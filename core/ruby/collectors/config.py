@@ -24,10 +24,10 @@ LABEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 &-]{0,23}$")  # = ruby.validate.L
 
 SCHEMA = "ruby-collectors/v1"
 FILE_NAME = "collectors.json"
-SOURCES = ("calendar", "travel", "todoist", "reminders", "weather", "bills", "mail")
+SOURCES = ("calendar", "travel", "todoist", "reminders", "weather", "bills", "mail", "clickup")
 
 DEFAULT_TIMEOUTS = {"default": 20, "calendar": 35, "travel": 30, "todoist": 20, "reminders": 35, "weather": 20,
-                    "bills": 5, "mail": 10, "notes_obsidian": 10, "notes_apple": 30}
+                    "bills": 5, "mail": 10, "notes_obsidian": 10, "notes_apple": 30, "clickup": 30}
 NOTES_KINDS = {"obsidian": "notes_obsidian", "apple": "notes_apple"}  # ``notes.<kind>`` -> snapshot source
 
 DEFAULTS = {
@@ -40,6 +40,7 @@ DEFAULTS = {
     "reminders": {"lists": {}, "unmapped_lane": STRICT_LANE, "horizon_h": 48, "limit": 100},
     "weather": {"lat": None, "lon": None, "hours": 24, "block_h": 3},
     "bills": {"path": None, "horizon_days": 7, "overdue_days": 14, "limit": 50},
+    "clickup": {"lists": {}, "unmapped_lane": STRICT_LANE, "horizon_h": 48, "overdue_days": 14, "limit": 50},
     "mail": {"accounts": {}, "unmapped_lane": STRICT_LANE, "since_h": 24, "limit": 200,
              "bodies": {"enabled": True, "per_message_chars": 2000, "total_chars": 20000, "max_messages": 50}},
     # Notes (S7). Configured as ``notes: {obsidian: {...}, apple: {...}}``; parsed into flat per-source sections.
@@ -55,7 +56,8 @@ DEFAULTS = {
 }
 NOTES_INTS = ("recent", "limit", "per_note_chars", "total_chars", "max_file_bytes", "scan_limit", "scan_total_chars")
 MAPPING_KEYS = {"calendar": ("lanes", "accounts"), "todoist": ("projects",), "reminders": ("lists",),
-                "mail": ("accounts",), "notes_obsidian": ("folders",), "notes_apple": ("folders",)}
+                "mail": ("accounts",), "notes_obsidian": ("folders",), "notes_apple": ("folders",),
+                "clickup": ("lists",)}
 
 
 class ConfigError(ValueError):

@@ -1118,7 +1118,12 @@ class Router:
         res.tokens_out = int(usage.get("completion_tokens") or 0)
         res.model = doc.get("model") if isinstance(doc.get("model"), str) else c["model"]
         try:
-            content = doc["choices"][0]["message"]["content"]
+            message = doc["choices"][0]["message"]
+            content = message.get("content") or ""
+            # Some servers (LM Studio) honour neither enable_thinking nor the token budget and
+            # return the whole answer in reasoning_content with content left empty.
+            if not content.strip():
+                content = message.get("reasoning_content") or ""
             data = parse_content(content)
         except (KeyError, IndexError, TypeError, ValueError):
             res.outcome, res.error = "invalid_output", "unparseable"

@@ -1,4 +1,7 @@
-"""Bills collector: the Bills Register markdown table (schema ``bills-register/v1``), personal lane only.
+"""Bills collector: the Bills Register markdown table (schema ``bills-register/v1``).
+
+Lane comes from the ``lane`` column (``personal`` | ``business`` | ``work``); a missing or blank
+value falls to ``default_lane`` (personal). Anything else is dropped.
 
 Columns: payee, category, due_rule, next_due, amount, autopay, status, source, last_seen. Eligible rows
 are ``status`` ``active`` or ``autopay`` with ``next_due`` from ``overdue_days`` ago through
@@ -18,6 +21,7 @@ from . import base
 SOURCE = "bills"
 SCHEMA = "bills-register/v1"
 COLUMNS = ("payee", "category", "due_rule", "next_due", "amount", "autopay", "status", "source", "last_seen")
+_LANES = {"personal", "business", "work"}
 ELIGIBLE = {"active", "autopay"}
 _DIGITS = re.compile(r"\d{4,}")
 _DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
@@ -97,9 +101,12 @@ def collect(cfg: dict, now: datetime) -> base.Result:
             else:
                 continue
             payee = _mask(r.get("payee"))
+            lane = (r.get("lane") or "").strip().casefold() or cfg.get("default_lane", "personal")
+            if lane not in _LANES:
+                continue
             ref = "bill:" + hashlib.sha256(f"{payee}|{_mask(r.get('due_rule'))}".encode()).hexdigest()[:12]
             records.append(base.record(
-                "personal", SOURCE, ref, fetched, payee=payee, category=_mask(r.get("category")),
+                lane, SOURCE, ref, fetched, payee=payee, category=_mask(r.get("category")),
                 due_rule=_mask(r.get("due_rule")), next_due=due.isoformat() if due else None,
                 overdue=bool(due and due < today), amount=_amount(r.get("amount", "")),
                 autopay=_yes(r.get("autopay", "")), status=status, source_hint=_mask(r.get("source")),

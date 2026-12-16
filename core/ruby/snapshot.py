@@ -19,13 +19,13 @@ import time
 from datetime import datetime, timezone
 
 from . import planning_firewall as firewall
-from .collectors import base, bills, calendar, mail, notes_apple, notes_obsidian, reminders, todoist, travel, weather
+from .collectors import base, bills, calendar, clickup, mail, notes_apple, notes_obsidian, reminders, todoist, travel, weather
 from .collectors import config as ccfg
 from .collectors import http as chttp
 from .collectors.almanac import make_runner
 
 SCHEMA = "ruby-snapshot/v1"
-INDEPENDENT = ("todoist", "reminders", "weather", "bills", "mail", "notes_obsidian", "notes_apple")
+INDEPENDENT = ("todoist", "reminders", "weather", "bills", "mail", "notes_obsidian", "notes_apple", "clickup")
 SKIP_REASON = "calendar_partial"
 
 DECISION_FIELDS = {
@@ -118,6 +118,7 @@ def default_collectors(cfg: dict) -> dict:
         "mail": lambda sec, now: mail.collect(sec, now),
         "notes_obsidian": lambda sec, now: notes_obsidian.collect(sec, now),
         "notes_apple": lambda sec, now: notes_apple.collect(sec, now),
+        "clickup": lambda sec, now: clickup.collect(sec, now),
     }
 
     for name in ('calendar', 'mail', 'todoist'):
