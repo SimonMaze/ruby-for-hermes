@@ -1,23 +1,28 @@
 # Ruby
 
-A local-first, generic proactive assistant for Hermes (macOS beta and Windows practice preview `v0.1.0-beta.5`). On a schedule, deterministic
+A local-first, generic proactive assistant for Hermes (Beta 15.5 source preview, Ruby 0.25.5: beta on macOS and Linux, practice preview on Windows). On a schedule, deterministic
 code builds a situation snapshot (calendar, tasks, reminders, weather, travel time, bills, recent conversations with
 the user's other, optional assistants); a local model decides whether one short offer is worth sending now; Ruby
 sends it on its own Telegram bot (or iMessage, when bound) and learns from the user's emoji reactions.
 
 Profile id: `ruby`. `requires-python >= 3.11`.
 
-**Dependencies.** The tick, digest, dream, collectors, validator and sender use the Python standard library only.
+**Dependencies.** The tick, digest, dream, collectors, validator and sender need no third-party package; a few of
+them import Hermes modules where noted below.
 A few parts need what Hermes' own Python provides, so run Ruby under that interpreter:
 
-- PyYAML: `rubyctl.py` (it reads the profile's `config.yaml`); look-up-only questions to other profiles
-  (`ruby/asks.py`; without PyYAML every ask is refused); and the Telegram home-chat fallback in `ruby/questions.py`,
-  which reads `config.yaml` only when `.env` has no `TELEGRAM_HOME_CHANNEL` (without PyYAML there is no fallback).
+- PyYAML or `ruamel.yaml`: `rubyctl.py` (it reads the profile's `config.yaml`); look-up-only questions to other profiles
+  (`ruby/asks.py`; with neither, every ask is refused); and the Telegram home-chat fallback in `ruby/questions.py`,
+  which reads `config.yaml` only when `.env` has no `TELEGRAM_HOME_CHANNEL` (with neither, there is no fallback).
 - Hermes modules: the cron store API (`cron`) for `rubyctl.py` and the Ideas engine (`ruby/ideas.py`, which also
   uses `hermes_constants` and Hermes' `pm` dependency environment), and `hermes_constants` for the `ruby_feedback`
-  plugin.
+  plugin. Imported only where used: `hermes_cli`, `agent` and `tools` for the in-process host binding
+  (`ruby/hermes_host.py`) and hosted connector reads (`ruby/collectors/hosted_read.py`), `gateway` for native
+  delivery targets (`ruby/native_targets.py`), and Hermes' web tools for the look-up worker (`ruby/prep/adapters.py`).
 - `psutil`, optional: the Ideas engine uses it when present to detect a finished process, and otherwise falls back to
   `os.kill(pid, 0)`.
+- The optional TickTick connection (`ruby/ticktick_mcp.py`): Hermes' MCP client packages (`mcp`, `httpx2`),
+  Hermes' `tools.mcp` module, and PyYAML or `ruamel.yaml`. Without them the TickTick source reports itself unavailable.
 
 ## Safe by default: fresh install is practice mode
 
@@ -57,8 +62,11 @@ paused unless `--activate` is given, and Ruby's actions stay at level `practice`
   exists every send is refused unsent on every channel; what it held back is listed in
   `workspace/imsg/SERVICE_STOP.refused.jsonl`.
 - **Outbound secret gate:** `ruby/secrets.py` (API keys, tokens, JWTs, auth headers, `password=`-style values, PEM
-  keys, long high-entropy tokens) blocks any offer, question or digest line carrying one; learned facts never store
-  one. Counts only (`findings.secrets_blocked`).
+  keys, long high-entropy tokens, base32 seeds) blocks any offer, question or digest line carrying one; learned facts
+  never store one. Counts only (`findings.secrets_blocked`). A base32 seed shorter than 32 characters is recognised
+  only near a word such as 2FA, authenticator, setup key, secret or seed, or when written in groups of four; a bare
+  16-character code passes, because it looks like any order or booking reference.
+  `python tests/secret_rates.py` measures what is caught and what ordinary text is stopped.
 - **Shadow calibration:** in shadow mode the evening digest (and `rubyctl.py digest` on demand) shows what Ruby would
   have sent.
 
@@ -83,20 +91,25 @@ treated as a deny term so it never appears in a learned pattern.
   `ruby/validate.py` before any cap or send. Judgment bench: `rubyctl.py bench` on your own labelled JSONL set.
 - External sidecar intake is opt-in (`intake.json` in the data dir; absent = off). Read-only integration uses the
   versioned `export_v1_*` SQLite views; see `SQLITE-OBSERVER.md`.
-- Dream cycle (`ruby_dream.py`): once per night inside 23:30–07:00 when the local router is idle; replays the day,
+- Dream cycle (`ruby_dream.py`): once per night inside 23:30–07:00 when the local router is idle (an
+  `openai-local` server needs `idle_policy`, see `docs/LOCAL-INFERENCE.md`); replays the day,
   consolidates learned facts and ranks tomorrow's queue. **It sends nothing.** Options: `config/dream.example.json` on POSIX or `config/dream.windows.example.json` on Windows. Use a fully qualified executable path.
+- Check monitor (`ruby_monitor.py`, `ruby/check_monitor.py`, `monitorctl.py`): opt-in, started by launchd, systemd or
+  your own scheduler, never by Hermes. It reads Ruby's store and sends one fixed alert per outage through `hermes send`.
 - Controls contract: `docs/design/controls-contract-v*.md` (mirrored by the Ruby Controls plugin).
 
 Cron grid (created paused): `[ruby] Tick` `*/30 * * * *`, `[ruby] Digest`, `[ruby] Dream`, all no-agent, local
 delivery, `catch_up=false`; `ruby/schedule.py` decides the band, so missed fires are never replayed.
 
-## Time zone (fixed in this beta)
+## Time zone
 
-Ruby's clock is fixed to **`America/New_York`** (US Eastern, DST-aware) in this release, whatever the Mac's own time
-zone is. Bands, quiet hours, Max support hours, the Day Driver windows, the hands executor's daily grants and every
-job's schedule (`jobs/jobs.json` passes `timezone` to each job) are evaluated in that zone, and Controls v4 refuses an
-`hours.timezone` other than it (`invalid:hours_timezone`). Outside US Eastern, enter times as Eastern times or keep
-Ruby in practice mode. Other zones are not supported yet.
+Ruby's clock follows the zone in its settings (`hours.timezone`), whatever the computer's own time zone is. The
+default is **`America/New_York`** (US Eastern, DST-aware). Any IANA zone the tz database lists is accepted, such as
+`Europe/London`; anything else is refused with `invalid:hours_timezone` (`ruby/hours.py`). Ruby's hours, quiet hours
+and check-ins follow that zone. Each job's schedule carries its own `timezone` (`jobs/jobs.json`), and each Ideas
+routine names its zone in its record (none means `America/New_York`; `ruby/ideas.py` `routine_zone()`). Saving a new
+zone doesn't move existing jobs or routines, `rubyctl reschedule` does. Stored local dates are never rewritten; daily
+limits count them as described in `ruby/store.py` (`on_day()`, `counted_day()`). To change the zone, follow [Change Ruby's time zone](../docs/USER-GUIDE.md#change-rubys-time-zone).
 
 ## Setup: model router (optional)
 
@@ -116,7 +129,10 @@ With `router.json` (start from `config/router.example.json`), `ruby/router.py` t
 Ruby never calls a load or unload endpoint. `models_path` and `slots_path` can be changed to other absolute paths;
 neither can be switched off.
 
-**Ollama, LM Studio and other OpenAI-compatible servers are not supported in this beta and were not tested.** Ruby's
+**Ollama, LM Studio and other OpenAI-compatible servers on the same machine work only through the opt-in
+`openai-local` client (`"client": "openai-local"` in `router.json`; see
+[LOCAL-INFERENCE.md](../docs/LOCAL-INFERENCE.md)). It was run by hand against real Ollama, LM Studio and vLLM servers with
+invented data; [what was run](../docs/LOCAL-INFERENCE.md#what-was-run-against-real-servers) lists the limits.** The rest of this section is about the default `llama.cpp` client. Its
 defaults expect a llama.cpp router (`/models` and `/slots`); an OpenAI-compatible server usually lists its models at
 `/v1/models` instead, so with the defaults Ruby records `offline`. A synthetic probe of the client alone (no real
 server) showed that with `"models_path": "/v1/models"` and no `/slots` endpoint the client reports `ready` and sends
@@ -124,12 +140,61 @@ the request. That does not show that a given runtime accepts the request body ab
 shape, or follows `top_k` and `enable_thinking`. Without `/slots` Ruby also cannot see that the server is busy and
 leaves queueing to the server. Treat such a setup as unverified and keep Ruby in practice mode while you check it.
 
+## Setup: dream source groups (optional)
+
+Overnight, the dream's connect step only keeps an idea that rests on at least two kinds of input (learned facts, open
+follow-ups, Todoist tasks, calendar). One invoice can still reach Ruby several ways and look like several inputs. List
+the sources that repeat each other in `connect.source_groups` in `dream.json`, and each group counts as one source.
+Without the setting, or with an empty list, nothing changes.
+
+This example treats two intake sources and Todoist as one source. Save it as `dream.json` in the data dir:
+
+```json
+{
+  "schema": "ruby-dream/v1",
+  "connect": {"source_groups": [["ext:mailroom", "ext:finance", "todoist"]]}
+}
+```
+
+It needs both intake sources in `intake.json` (if you already have that file, use your own source names instead):
+
+```json
+{
+  "schema": "ruby-intake/v1",
+  "sources": {
+    "mailroom": {"max_per_day": 5, "live": "never", "counts_toward_precision": false, "mute_namespace": "mailroom"},
+    "finance": {"max_per_day": 5, "live": "never", "counts_toward_precision": false, "mute_namespace": "finance"}
+  }
+}
+```
+
+Check it with `rubyctl.py dream run --dry-run`, which prints the reason if the file is refused and writes nothing.
+
+**Names you can use:** `todoist`, `calendar` (events and the free evenings worked out from them), `session_scan`
+(follow-ups found in your conversations) and `ext:<name>` for a source in `intake.json`. The connect step reads no
+mail, reminders or bills directly, so those names are refused.
+
+**With groups set**, an idea needs two inputs of different kinds from separate sources:
+
+- Inputs from one group never back each other up. A source in no group stays its own source.
+- A learned fact records how Ruby read it (a memory file, a conversation, another profile), not which system it came
+  from. It might repeat a grouped source, so it never backs up a grouped source. It can still back up a source in no
+  group, except the conversation follow-ups when the fact came, or may have come, from a conversation.
+- A check-in on something you said you would do repeats an item Ruby already saw, so it follows the same rule as a
+  learned fact. A learned fact and a check-in don't back each other up either.
+- Your own answer to one of Ruby's questions is a separate source.
+
+A name may appear once across all groups. An unknown name, a repeated name, an empty group or a wrong type makes
+`dream.json` invalid, and so does naming an intake source that `intake.json` does not list. As with any other bad value
+in that file, the whole dream is then skipped for that night (`config_invalid` in `rubyctl.py dream status`). The
+separate preparation pass (`prep.json`) has its own evidence rule and does not use these groups.
+
 ## Setup: Calendar, Reminders and travel time (Almanac)
 
 The `calendar` and `reminders` collectors, and the primary travel-time source, need **Almanac**, a separate macOS
-companion app. **It is not part of this repository and is not distributed with Ruby**; this repository has no source
-code, build instructions or download for it (see [../DEPENDENCIES.md](../DEPENDENCIES.md), section 6). Without it,
-those features are unavailable in this beta.
+companion app. **It is not part of this repository and is not distributed with Ruby.** It has its own public
+repository, where you [build it from source](https://github.com/AtlasOmnia/almanac#build-and-try-it) (see also
+[../DEPENDENCIES.md](../DEPENDENCIES.md), section 6). Without it, those features are unavailable.
 
 What the code does, so you can check an Almanac you already have:
 
@@ -157,8 +222,9 @@ prepared `find.json`, `reminders.json` and `travel.json` files instead of starti
 [Hermes connectors](../docs/CONNECTORS.md) can supply Gmail unread inbox metadata, Google Calendar and
 Todoist tasks in a named profile. These experimental reads do not add a Google sign-in to Ruby.
 
-- **Local mail** uses Apple Mail's index and `.emlx` files. Google accounts in Apple Mail were not tested.
-- **Local calendar** uses Almanac. Google calendars in Apple Calendar were not tested.
+- **Local mail (Mac)** uses Apple Mail's index and `.emlx` files. Google accounts in Apple Mail were not tested. An opt-in
+  [deeper search](../docs/USER-GUIDE.md#find-bills-youve-already-opened) also looks for bills in read mail and other folders.
+- **Local calendar (Mac)** uses Almanac. Google calendars in Apple Calendar were not tested.
 - **Contacts:** there is no contacts collector.
 - The Day Driver's optional `calendar_id` (`<id>@group.calendar.google.com`) is handed to a separate calendar
   executor that is not part of this repository; Ruby only drops text-free requests into its queue.
@@ -176,6 +242,20 @@ Add a `notes` section to `collectors.json` (see `config/collectors.example.json`
   scripting interface (JXA), never the database file. macOS Automation permission is required; until allowed,
   coverage shows `notes_apple` with error `automation_denied`. Locked notes are skipped.
 - Bodies are capped, marked untrusted, used for one tick in memory and never stored.
+- **Notion / Evernote** (issue #40): `notes.notion` / `notes.evernote` with `server` = the Hermes MCP server for
+  `https://mcp.notion.com/mcp` / `https://mcp.evernote.com/mcp` (`auth: oauth`, signed in with `hermes -p ruby mcp
+  login <server>`). Only the read tools are allowed (Notion `notion-search`, `notion-fetch`; Evernote `search_notes`,
+  `get_note`); every other tool is refused before anything is sent. `limit` is at most 25.
+- **Google Keep** (issue #40): `notes.keep.export_dir` = an unzipped Google Takeout folder (or its `Keep` folder).
+  Labels are folders; every record carries `exported` (the copy's date).
+- **Google Keep for Google Workspace** (issue #40): `notes.keepworkspace.key_file` = the absolute path of the service-account
+  key file a Workspace super administrator gave you (domain-wide delegation for `keep.readonly` only; the file must be
+  private to you), `notes.keepworkspace.mailbox` = the one address to read. Read live and read-only in a separate
+  worker (`ruby/collectors/notes_keep_workspace.py`); every note counts as work (the API has no labels).
+- **Any other app** follows the notes contract (`ruby/collectors/notes_contract.py`): a reader registered with
+  `notes_contract.register(kind, factory)` and a section `notes.<kind>` with `"contract": "ruby-notes/v1"`. Its records
+  are `notes_<kind>` and get every notes rule above. A note without a folder counts as work. OneNote is refused with
+  the reason (docs/NOTES.md).
 
 ## Setup: Telegram (only for live mode)
 
@@ -188,7 +268,8 @@ Add a `notes` section to `collectors.json` (see `config/collectors.example.json`
    allowed user in the home chat: `stop`, `stop today`, `pause Nh` and `resume`; and, as a reply to one exact Ruby
    message, `go` / `do it`, the check-in and plan words (`done`, `+30`, `later`, `skip`, `tomorrow`, and short
    answers such as `finished`) and follow-up choices. Ruby applies them, skips that chat turn and sends one fixed
-   confirmation. Some replies are recorded and still reach the chat: `undo` to a message that carries an executed
+   confirmation. A one-word check-in answer (`done`, `+30`, `later`, `skip`, or `tomorrow` on an accepted plan) is applied without a confirmation and
+   still reaches the chat. Some replies are recorded and still reach the chat: `undo` to a message that carries an executed
    action queues an undo, `on it` or `done` to an offer marks it handled, and `too much` labels that text
    `not_useful`. Everything else reaches Ruby's chat as usual. See `plugins/ruby_feedback/__init__.py`.
 

@@ -19,7 +19,9 @@ import time
 from datetime import datetime, timezone
 
 from . import planning_firewall as firewall
-from .collectors import base, bills, calendar, clickup, mail, notes_apple, notes_obsidian, reminders, todoist, travel, weather
+from .collectors import (base, bills, calendar, clickup, mail, notes_apple, notes_obsidian, reminders, todoist,
+                        travel, weather)
+from .collectors import apple_events
 from .collectors import config as ccfg
 from .collectors import http as chttp
 from .collectors.almanac import make_runner
@@ -35,6 +37,7 @@ DECISION_FIELDS = {
     "reminders": ("lane", "title", "due", "overdue"),
     "weather": ("lane", "block_start", "precip_bucket", "temp_bucket", "alerts"),
     "bills": ("lane", "payee", "next_due", "amount", "status", "eligible", "needs_confirmation", "overdue"),
+    "clickup": ("lane", "title", "due", "overdue", "status"),
     # Bodies are deliberately not decision fields: the hash is keyed by message, not by its text.
     "mail": ("lane", "pointer_only", "subject", "subject_hash", "unread", "flagged", "needs_reply", "count",
              "subject_hashes"),
@@ -47,7 +50,9 @@ FAMILY = {"almanac_travel": "travel", "osrm_estimate": "travel"}
 # as todoist (provider alias, account digest, item id and contract tag are bookkeeping, not decisions)
 TASK_SOURCE = re.compile(r"task_[0-9a-f]{16}", re.ASCII)
 TASK_DECISION_FIELDS = ("lane", "title", "due", "overdue", "priority")
-NON_DECISION = {"fetched_at"}
+# issue #40: every other notes app (``notes_<kind>``, ``collectors.notes_contract``) has the notes decision fields
+NOTE_SOURCE = re.compile(r"notes_[a-z][a-z0-9]{1,23}", re.ASCII)
+NON_DECISION = {"fetched_at", "said_at"}
 # Todoist reader -> the ref prefix its records carry. The snapshot's todoist coverage names the active one
 # (``ref_prefix``), so an OK list, even an empty one, vouches only for that reader's refs: a reader switch leaves the
 # other reader's task-linked state alone instead of reading it as completed.
@@ -66,8 +71,10 @@ def ok_ref_prefixes(coverage) -> set:
     for c in coverage or []:
         if not isinstance(c, dict) or not c.get("ok"):
             continue
-        if c.get("task_contract") is not None and c.get("complete") is not True:
+        if c.get("task_contract") is not None and (c.get("complete") is not True or c.get("windowed") is True):
             continue    # a provider-neutral task source vouches for its absences only when its answer was complete
+        if isinstance(c.get("wider"), dict) and c.get("complete") is False:
+            continue    # issue #28: a failed or cut mail search says nothing about what is gone
         if c.get("source") == "todoist":
             prefix = c.get("ref_prefix", "todoist")
             if prefix in TODOIST_REF_PREFIXES:
@@ -104,7 +111,8 @@ def hosted_calendar_fn(cfg):
 
 def default_collectors(cfg: dict) -> dict:
     alm = cfg.get("almanac") or {}
-    runner = make_runner(alm.get("app"), alm.get("bridge_dir"), json_dir=alm.get("json_dir"))
+    runner = apple_events.choose(cfg, make_runner(alm.get("app"), alm.get("bridge_dir"),
+                                                  json_dir=alm.get("json_dir")))   # issue #39: built-in reader
     http = chttp.get_json
     readers = {
         "calendar": lambda sec, now: calendar.collect(sec, now, almanac=runner),
@@ -124,7 +132,19 @@ def default_collectors(cfg: dict) -> dict:
     for name in ('calendar', 'mail', 'todoist'):
         if (cfg.get(name) or {}).get('provider') == 'hermes':
             readers[name] = lambda sec, now, source=name: _hosted(source, sec, now)
+    for source in note_apps(cfg):   # issue #40: imported only when an app is set up
+        readers[source] = lambda sec, now, kind=source.removeprefix("notes_"): _note_app(kind, sec, now)
     return readers
+
+
+def note_apps(cfg: dict) -> list[str]:
+    """Configured notes apps that follow the notes contract (every ``notes_<kind>`` but Obsidian and Apple Notes)."""
+    return sorted(s for s in (cfg or {}) if s not in INDEPENDENT and ccfg.is_notes_source(s))
+
+
+def _note_app(kind, sec, now):
+    from .collectors import notes_contract
+    return notes_contract.collect(kind, sec, now)
 
 
 class _Job:
@@ -196,7 +216,7 @@ def build(cfg: dict, now: datetime, *, collectors: dict | None = None, task_bind
     if on("calendar"):
         jobs["calendar"] = _Job("calendar", fns["calendar"], (_section(cfg, "calendar", tmo("calendar")), now),
                                 tmo("calendar")).start()
-    for s in INDEPENDENT:
+    for s in (*INDEPENDENT, *note_apps(cfg)):
         if on(s):
             jobs[s] = _Job(s, fns[s], (_section(cfg, s, tmo(s)), now), tmo(s)).start()
     task_labels = set()
@@ -228,13 +248,20 @@ def build(cfg: dict, now: datetime, *, collectors: dict | None = None, task_bind
     cov = sorted((base.coverage(s, bool(res.coverage.get("ok")), res.coverage.get("error"), len(res.records))
                   for s, res in results.items()), key=lambda c: c["source"])
     for c in cov:
+        if c["source"] == "mail" and isinstance(results["mail"].coverage.get("wider"), dict):  # issue #28: codes only
+            c["wider"] = results["mail"].coverage["wider"]
+            if results["mail"].coverage.get("complete") is False:
+                c["complete"] = False
         if c["source"] == "todoist":
             c["ref_prefix"] = todoist_ref_prefix(cfg)
         elif c["source"] in task_labels:
             from .task_sources import CONTRACT
             res = results[c["source"]].coverage
             c["task_contract"] = CONTRACT
-            c["complete"] = bool(c["ok"] and res.get("task_contract") == CONTRACT and res.get("complete") is True)
+            if res.get("windowed") is True:
+                c.update(windowed=True, complete=False)
+            else:
+                c["complete"] = bool(c["ok"] and res.get("task_contract") == CONTRACT and res.get("complete") is True)
     freshness = {}
     for s, res in results.items():
         if res.records:
@@ -267,7 +294,8 @@ def _round_ts(text):
 def _normalize(r: dict) -> dict:
     src = str(r.get("source"))
     fam = FAMILY.get(src, src)
-    fields = DECISION_FIELDS.get(fam) or (TASK_DECISION_FIELDS if TASK_SOURCE.fullmatch(fam) else None)
+    fields = DECISION_FIELDS.get(fam) or (TASK_DECISION_FIELDS if TASK_SOURCE.fullmatch(fam) else None) or (
+        DECISION_FIELDS["notes_obsidian"] if NOTE_SOURCE.fullmatch(fam) else None)
     out = {"source": fam, "ref": r.get("ref")}
     keys = fields if fields is not None else sorted(k for k in r if k not in NON_DECISION)
     for k in keys:

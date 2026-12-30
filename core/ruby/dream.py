@@ -30,6 +30,15 @@ Cron ``[ruby] Dream`` fires ``*/30 0-8,22-23 * * *``; code decides what a fire d
   (§8: a busy slot, another loaded model or a held lease is *waited on*; nothing is ever loaded over another model, so
   a model swap is never forced). The wait is bounded by ``start_wait_s``, the fire budget and the window end; when it
   runs out the night stays ``waiting`` for the next fire, or becomes ``skipped/window_closed`` when the window is over.
+  An ``openai-local`` server cannot show that it is idle, so by default the night waits. With ``idle_policy``
+  ``available`` the owner accepts that: the same waits then ask only whether the model is available and the lease is
+  free (``Router.wait_available``), and the run says ``available``, never idle.
+  A model picked in Hermes is used only with the dream's own permission (``provider_setup.permit_dream``); without it
+  a saved model choice holds the whole night, and a saved task choice always does (see :func:`run`). Every such route
+  is treated as remote: only labelled personal / business items without a recognised secret leave
+  (:func:`_keep_shareable`), nothing is used in its place, and a refusal or reached limit is the run's visible reason.
+  A request that failed is not repeated, but a fire killed during one leaves its stage ``running`` and the next fire
+  sends it again; every send is charged.
   Without ``router.json`` only the lease file is polled and the model stage is skipped (``no_router``); an offline
   router still lets the database-only stages run. S14.3: the start gate re-polls an offline router for
   ``judge.json`` ``offline_grace_s`` (90 s); a model stage that then finds the gate offline waits for readiness
@@ -44,7 +53,7 @@ Cron ``[ruby] Dream`` fires ``*/30 0-8,22-23 * * *``; code decides what a fire d
   Each stage has a time budget (``stages.<name>.time_s``); the model stage also has a token budget (``tokens``) that
   caps its input size.
 - Stages, in order (counts only are logged; never text):
-  1. ``replay`` — the day's ticks, offers, deliveries, reactions / replies, ignored offers, questions, asks, and
+  1. ``replay`` — the day's ticks, offers, deliveries, reactions / replies, confirmed silence, questions, asks, and
      per-kind usefulness (Laplace-smoothed, trailing ``prepare.usefulness_days``).
   2. ``consolidate`` — inferred learned facts only (``inferred = 1``; the user's answers are never updated or
      deleted): retire facts that hold a secret, are contradicted by an answer on the same topic, or whose connected
@@ -57,9 +66,12 @@ Cron ``[ruby] Dream`` fires ``*/30 0-8,22-23 * * *``; code decides what a fire d
      deterministic genericness validator first. Two-phase like connect; evidence is idempotent per key.
   4. ``connect`` — one local-model pass over the day's new facts, open candidates and the next ``calendar_days`` of
      calendar (+ code-computed free evenings) proposing cross-source candidates. WORK / local-only inputs never reach
-     the prompt (they are kept only as validator context); every proposal must cite >= 2 rendered inputs from >= 2
-     source kinds and pass ``validate.validate`` exactly like a tick offer. Accepted ones are stored as open
-     ``dream_connect`` candidates (``not_before`` = window end) — stored, never sent; the morning tick judges them.
+     the prompt (they are kept only as validator context), and neither does their timing: free evenings are left out
+     when a hidden event would change any of them; every proposal must cite >= 2 rendered inputs from >= 2
+     source kinds (and, when the owner lists sources that repeat each other in ``connect.source_groups``, on
+     separate sources: :func:`_corroborated`) and pass ``validate.validate`` exactly like a tick offer. Accepted
+     ones are stored as open ``dream_connect`` candidates (``not_before`` = window end) — stored, never sent; the
+     morning tick judges them.
      Inputs also include the open personal/business Todoist tasks of the latest tick snapshot (WORK / local-only tasks
      are validator context only). A proposal may carry an optional generic ``proposed_action`` (``ruby.actions``):
      it is checked here (never-list, allowlist, param schema, lane) and stored text-free in the candidate payload —
@@ -91,9 +103,9 @@ import uuid
 from datetime import date, datetime, time as dtime, timedelta, timezone
 from pathlib import Path
 
-from . import (__version__, actions, changes, gpulease, judge, learn, learned, paths, patterns, rollup, secrets, store,
-               validate)
-from . import router as router_mod
+from . import (__version__, actions, changes, gpulease, judge, learn, learned, open_items, paths, patterns, rollup,
+               secrets, store, validate)
+from . import router as router_mod, schedule_evidence
 from .collectors import config as collectors_config
 from .schedule import current_zone, to_local, to_utc
 from . import hours as _h
@@ -114,10 +126,15 @@ RETRY_JITTER_S = 120
 RETRY_MODEL_WAIT_S = 60   # F8: a retry attempt re-polls an offline router this long (once per fire)
 LEARN_MODEL_PENDING = "model:"   # learn row reason prefix: database work done, model part pending (G1)
 SOURCE = "dream_connect"
-NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
+NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}\Z")   # F11 (G3-9): \Z, never $ (a final newline)
 KIND_RE = re.compile(r"[^a-z0-9_-]+")
 EVENING = _h.DREAM_EVENING
 TASK_SNAPSHOT_AGE = timedelta(hours=36)  # connect reads Todoist tasks from a tick snapshot at most this old
+# What a connect prompt may hold on a Hermes route, and the candidate sources reviewed for it. Anything added later
+# stays on this computer until it is listed here; the opt-in context store must never be.
+HOSTED_SECTIONS = {"tomorrow", "facts", "candidates", "tasks", "calendar", "free_evenings", "learned_patterns"}
+HOSTED_SOURCES = ("session_scan", "commitment")      # plus ``ext:<intake source>``
+HOSTED_GROUPS = ("facts", "candidates", "tasks", "calendar")
 WEEKDAYS = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
 
 DEFAULTS = {
@@ -127,6 +144,7 @@ DEFAULTS = {
     "max_fire_s": 3000,
     "retry_interval_s": 3600,
     "poll_interval_s": 30,
+    "idle_policy": "proven",
     "stages": {
         "replay": {"enabled": True, "time_s": 120},
         "consolidate": {"enabled": True, "time_s": 120},
@@ -137,7 +155,8 @@ DEFAULTS = {
     },
     "consolidate": {"merge_similarity": 0.8, "strengthen_step": 0.05, "max_confidence": 0.99, "decay_after_days": 30,
                     "decay_step": 0.1, "retire_below": 0.2, "thumbs_down_retire": 2, "review_days": 30},
-    "connect": {"calendar_days": 7, "max_candidates": 5, "candidate_ttl_days": 3, "max_inputs": 60},
+    "connect": {"calendar_days": 7, "max_candidates": 5, "candidate_ttl_days": 3, "max_inputs": 60,
+                "source_groups": []},
     "prepare": {"queue_size": 50, "usefulness_days": 14},
     "observe": dict(changes.DEFAULTS),
     "learn": {"bulk_min": 3, "ask_min_overlap": 2, "ask_window_h": 24, "model": True, "max_proposals": 5,
@@ -156,8 +175,11 @@ RANGES = {
     "learn.max_proposals": (0, 8), "learn.pattern_hints": (0, 8),
     **{f"observe.{k}": v for k, v in changes.RANGES.items()},
 }
+IDLE_POLICIES = ("proven", "available")   # ``available``: an openai-local server may be used without proof it is idle
 EXT_KEYS = {"name", "command", "timeout_s", "max_runs_per_night"}
 EXT_TIMEOUT_MAX = 3000
+GROUP_SOURCES = ("calendar", "todoist", "session_scan")   # connect.source_groups names, plus ``ext:<intake source>``
+INTAKE_PREFIX = "ext:"
 
 CONNECT_SYSTEM = (
     "You help a quiet proactive assistant prepare tomorrow. You see facts the user's assistants learned today, open "
@@ -213,6 +235,40 @@ def _section(doc: dict, key: str) -> dict:
     return {**DEFAULTS[key], **sub}
 
 
+def _source_groups(items) -> list[list[str]]:
+    what = "connect.source_groups"
+    if not isinstance(items, list):
+        raise ConfigError(f"{what} must be a list of groups")
+    seen: set[str] = set()
+    for i, group in enumerate(items):
+        if not isinstance(group, list) or not group:
+            raise ConfigError(f"{what}[{i}] must be a non-empty list of source names")
+        for name in group:
+            if not isinstance(name, str) or not (name in GROUP_SOURCES or (
+                    name.startswith(INTAKE_PREFIX) and NAME_RE.match(name[len(INTAKE_PREFIX):]))):
+                raise ConfigError(f"{what}[{i}]: unknown source {name!r} (known: {', '.join(GROUP_SOURCES)}, "
+                                  f"{INTAKE_PREFIX}<intake source>)")
+            if name in seen:
+                raise ConfigError(f"{what}: source {name!r} is listed more than once")
+            seen.add(name)
+    return [list(group) for group in items]
+
+
+def _check_intake_names(groups: list[list[str]], data_dir) -> None:
+    """Every ``ext:<name>`` in a group must be a source of ``intake.json``: a misspelt name would group nothing."""
+    names = [n for group in groups for n in group if n.startswith(INTAKE_PREFIX)]
+    if not names:
+        return
+    from . import intake
+    try:
+        known = (intake.load_config(data_dir) or {"sources": {}})["sources"]
+    except intake.ConfigError as exc:
+        raise ConfigError(f"connect.source_groups names an intake source, but {exc}") from exc
+    for name in names:
+        if name[len(INTAKE_PREFIX):] not in known:
+            raise ConfigError(f"connect.source_groups: unknown source {name!r} (not in intake.json)")
+
+
 def _external(items) -> list[dict]:
     if not isinstance(items, list):
         raise ConfigError("external_stages must be a list")
@@ -253,8 +309,10 @@ def parse_config(doc) -> dict:
         raise ConfigError(f"unknown dream config keys: {sorted(unknown)}")
     cfg = {k: v for k, v in DEFAULTS.items() if k not in ("window", "stages", "consolidate", "connect", "prepare",
                                                            "learn", "observe")}
-    cfg.update({k: doc[k] for k in ("enabled", "start_wait_s", "max_fire_s", "poll_interval_s", "retry_interval_s")
-                if k in doc})
+    cfg.update({k: doc[k] for k in ("enabled", "start_wait_s", "max_fire_s", "poll_interval_s", "retry_interval_s",
+                                    "idle_policy") if k in doc})
+    if cfg["idle_policy"] not in IDLE_POLICIES:
+        raise ConfigError(f"idle_policy must be one of {list(IDLE_POLICIES)}")
     if not isinstance(cfg["enabled"], bool):
         raise ConfigError("enabled must be a boolean")
     win = _section(doc, "window")
@@ -279,6 +337,7 @@ def parse_config(doc) -> dict:
         cfg["stages"][name] = s
     for key in ("consolidate", "connect", "prepare", "learn", "observe"):
         cfg[key] = _section(doc, key)
+    cfg["connect"]["source_groups"] = _source_groups(cfg["connect"]["source_groups"])
     for k, v in cfg["observe"].items():
         if isinstance(v, bool) or not isinstance(v, int):
             raise ConfigError(f"observe.{k} must be an integer")
@@ -305,30 +364,34 @@ def load_config(data_dir) -> dict:
         doc = json.loads(path.read_text())
     except (OSError, json.JSONDecodeError) as exc:
         raise ConfigError(f"dream.json unreadable: {type(exc).__name__}") from exc
-    return parse_config(doc)
+    cfg = parse_config(doc)
+    _check_intake_names(cfg["connect"]["source_groups"], data_dir)
+    return cfg
 
 
 # ---------- window ----------
 
 def window_bounds(night: str, cfg: dict) -> tuple[datetime, datetime]:
-    d = date.fromisoformat(night)
-    start = datetime.combine(d, _hm(cfg["window"]["start"], "start"), tzinfo=current_zone())
-    end = datetime.combine(d + timedelta(days=1), _hm(cfg["window"]["end"], "end"), tzinfo=current_zone())
-    return start, end
+    """[start, end) of ``night``'s window as real instants (``hours.instant``): a clock time that a spring change skips
+    is the first minute after the gap; one that an autumn change repeats is its first occurrence."""
+    d, tz = date.fromisoformat(night), current_zone().key
+    for k in ("start", "end"):
+        _hm(cfg["window"][k], k)
+    return (_h.instant(tz, d, _h.mins(cfg["window"]["start"])),
+            _h.instant(tz, d + timedelta(days=1), _h.mins(cfg["window"]["end"])))
 
 
 def night_of(now: datetime, cfg: dict) -> tuple[str | None, str]:
     """``(night, phase)``: phase ``in`` (inside the window), ``after`` (the morning after it closed) or ``before``
-    (the day / evening before it opens; night is None)."""
+    (the day / evening before it opens; night is None). Decided on :func:`window_bounds`' instants, so a window that
+    closed during a repeated hour does not open again."""
     local = to_local(now)
-    wall = local.time().replace(tzinfo=None)
-    start, end = _hm(cfg["window"]["start"], "start"), _hm(cfg["window"]["end"], "end")
-    if wall >= start:
-        return local.date().isoformat(), "in"
-    yesterday = (local.date() - timedelta(days=1)).isoformat()
-    if wall < end:
-        return yesterday, "in"
-    if wall < _h.NOON:
+    today, yesterday = local.date().isoformat(), (local.date() - timedelta(days=1)).isoformat()
+    for night in (today, yesterday):
+        start, end = window_bounds(night, cfg)
+        if to_utc(start) <= to_utc(now) < to_utc(end):
+            return night, "in"
+    if local.time() < _h.NOON:
         return yesterday, "after"
     return None, "before"
 
@@ -452,27 +515,28 @@ def kind_key(kind: str | None, item_ref: str | None) -> str:
 
 
 def usefulness(conn, lo: str, hi: str) -> dict:
-    """Per-kind useful / not_useful / ignored over offers created in [lo, hi) + a Laplace-smoothed ``score``."""
+    """Laplace-smoothed per-kind score. Silence gets at most a quarter vote per kind
+    across the window, never a feedback label or a pattern event. Keep the legacy
+    ignored counter at zero for readers of existing replay diagnostics.
+    """
     out: dict[str, dict] = {}
     rows = conn.execute(
-        "SELECT o.id, o.item_ref, c.kind, "
-        "(SELECT f.label FROM feedback f WHERE f.offer_id = o.id ORDER BY f.id DESC LIMIT 1) AS flabel, "
-        "(SELECT d.label FROM digest_items d WHERE d.offer_id = o.id) AS dlabel, "
+        f"SELECT o.item_ref, c.kind, {learn.RATING_SQL} AS label, "
         "(EXISTS (SELECT 1 FROM deliveries x WHERE x.offer_id = o.id AND x.status = 'confirmed') OR EXISTS "
         "(SELECT 1 FROM digest_items d2 WHERE d2.offer_id = o.id AND d2.state = 'confirmed')) AS shown "
         "FROM offers o LEFT JOIN candidates c ON c.id = o.candidate_id WHERE o.created_at >= ? AND o.created_at < ?",
         (lo, hi)).fetchall()
     for r in rows:
-        k = out.setdefault(kind_key(r["kind"], r["item_ref"]), {"useful": 0, "not_useful": 0, "ignored": 0})
-        label = r["flabel"] or r["dlabel"]
-        if label == "useful":
-            k["useful"] += 1
-        elif label == "not_useful":
-            k["not_useful"] += 1
+        k = out.setdefault(kind_key(r["kind"], r["item_ref"]),
+                           {"useful": 0, "not_useful": 0, "ignored": 0, "weak_positive": 0})
+        label = r["label"]
+        if label in ("useful", "not_useful"):
+            k[label] += 1
         elif label is None and r["shown"]:
-            k["ignored"] += 1
+            k["weak_positive"] += 1
     for k in out.values():
-        k["score"] = round((k["useful"] + 1) / (k["useful"] + k["not_useful"] + k["ignored"] + 2), 3)
+        positive = k["useful"] + (0.25 if k["weak_positive"] else 0)
+        k["score"] = round((positive + 1) / (positive + k["not_useful"] + 2), 3)
     return out
 
 
@@ -481,9 +545,8 @@ def thumbs_down_by_fact(conn) -> dict[int, int]:
     counted once per offer for every fact the candidate was built from."""
     out: dict[int, int] = {}
     rows = conn.execute(
-        "SELECT o.id, c.payload FROM offers o JOIN candidates c ON c.id = o.candidate_id WHERE c.source = ? AND ("
-        "EXISTS (SELECT 1 FROM feedback f WHERE f.offer_id = o.id AND f.label = 'not_useful') OR "
-        "EXISTS (SELECT 1 FROM digest_items d WHERE d.offer_id = o.id AND d.label = 'not_useful'))", (SOURCE,))
+        "SELECT o.id, c.payload FROM offers o JOIN candidates c ON c.id = o.candidate_id WHERE c.source = ? "
+        f"AND {learn.RATING_SQL} = 'not_useful'", (SOURCE,))
     for r in rows:
         for fid in _json(r["payload"], {}).get("fact_ids", []) or []:
             if isinstance(fid, int):
@@ -521,7 +584,7 @@ def stage_replay(conn, night: str, cfg: dict, now: datetime) -> dict:
         "ticks": sum(ticks.values()), "ticks_by_decision": ticks,
         "offers": offers["n"], "questions_offered": offers["q"], "shadow_offers": offers["s"],
         "deliveries": deliveries, "reactions": reactions, "replies": q["answered"],
-        "ignored": sum(k["ignored"] for k in day_kinds.values()),
+        "ignored": 0, "weak_positive": sum(k["weak_positive"] for k in day_kinds.values()),
         "questions": {"asked": q["asked"], "answered": q["answered"]}, "asks": asks,
         "kinds": usefulness(conn, wlo, hi),
     }
@@ -660,6 +723,34 @@ def _restricted(lane, local_only) -> bool:
     return lane == "work" or bool(local_only)
 
 
+def evening_cutoff(refs, text):
+    """A suggested time limits freshness; it never establishes a commitment."""
+    days = [ref[8:] for ref in refs if isinstance(ref, str) and ref.startswith('evening:')]
+    if not days:
+        return None
+    limit = EVENING[1]
+    for match in re.finditer(r'\b(\d{1,2})(?::([0-5]\d))?\s*([ap]\.?m\.?)?\b', (text or '').lower()):
+        hour, minute, suffix = match.groups()
+        if suffix and 1 <= int(hour) <= 12:
+            h = int(hour) % 12 + (12 if suffix.startswith('p') else 0)
+        elif not suffix and 1 <= int(hour) <= 11 and (minute or re.search(
+                r'\bat\s*$', text[:match.start()], re.I)):
+            # The citation is specifically an evening, not a free-standing clock.
+            h = int(hour) + 12
+        elif not suffix and minute and int(hour) < 24:
+            h = int(hour)
+        else:
+            continue
+        clock = dtime(h, int(minute or 0))
+        if EVENING[0] <= clock < limit:
+            limit = clock
+    try:
+        day = min(date.fromisoformat(d) for d in days)
+    except ValueError:
+        return datetime(1970, 1, 1, tzinfo=timezone.utc)
+    return datetime.combine(day, limit, tzinfo=current_zone())
+
+
 def _free_evenings(events: list, start: date, days: int) -> list[str]:
     out = []
     for i in range(days):
@@ -701,11 +792,12 @@ def default_calendar_fn(data: Path):
         from .snapshot import hosted_calendar_fn
         return hosted_calendar_fn(ccfg)
     from .collectors import calendar as ccal
-    from .collectors import almanac
+    from .collectors import almanac, apple_events
 
     alm = ccfg.get("almanac") or {}
     # the same source the tick reads: a declared seam (json_dir) is never swapped for the live app
-    runner = almanac.make_runner(alm.get("app"), alm.get("bridge_dir"), json_dir=alm.get("json_dir"))
+    runner = apple_events.choose(ccfg, almanac.make_runner(alm.get("app"), alm.get("bridge_dir"),
+                                                           json_dir=alm.get("json_dir")))
 
     def fn(now, days):
         res = ccal.collect({**ccfg["calendar"], "horizon_h": 24 * (days + 1)}, now, almanac=runner)
@@ -718,7 +810,7 @@ def _connect_inputs(conn, night: str, cfg: dict, now: datetime, calendar_fn) -> 
     lo, _ = _day(night)
     tomorrow = date.fromisoformat(night) + timedelta(days=1)
     inp = {"facts": [], "candidates": [], "tasks": [], "calendar": [], "free_evenings": [], "hidden": [],
-           "work_excluded": 0, "calendar_error": 0}
+           "work_excluded": 0, "calendar_error": 0, "evenings_withheld": 0}
     for r in learned.active_facts(conn):
         if r["learned_at"] < lo:
             continue
@@ -729,16 +821,23 @@ def _connect_inputs(conn, night: str, cfg: dict, now: datetime, calendar_fn) -> 
             continue
         inp["facts"].append({**rec, "ref": f"F{r['id']}", "key": f"fact:{r['id']}", "id": r["id"],
                              "category": r["category"]})
+    # issues #34 / #36: open items first. Background facts only fill what is left: a fact learned on an earlier day
+    # reaches this stage from here alone (``facts`` holds the day's new ones).
+    background = open_items.background_sql()
     rows = conn.execute("SELECT * FROM candidates WHERE status = 'open' AND source != ? AND (expires_at IS NULL OR "
-                        "expires_at > ?) ORDER BY id DESC LIMIT ?", (SOURCE, store.iso(now), int(k["max_inputs"])))
+                        f"expires_at > ?) AND ({background} OR {open_items.open_sql()}) "
+                        f"ORDER BY {background}, id DESC LIMIT ?",
+                        (SOURCE, store.iso(now), store.iso(now), int(k["max_inputs"])))
     for r in rows:
         rec = {"lane": r["lane"], "local_only": bool(r["local_only"]), "text": r["text"] or ""}
         if _restricted(r["lane"], r["local_only"]):
             inp["hidden"].append(rec)
             inp["work_excluded"] += 1
             continue
-        inp["candidates"].append({**rec, "ref": f"C{r['id']}", "key": f"cand:{r['id']}", "kind": r["kind"],
-                                  "due": r["due"]})
+        due = schedule_evidence.candidate_due(r)
+        kind = "want" if r["source"] == "session_scan" and r["kind"] == "deadline" and not due else r["kind"]
+        inp["candidates"].append({**rec, "ref": f"C{r['id']}", "key": f"cand:{r['id']}", "kind": kind,
+                                  "due": due})
     snap = conn.execute("SELECT records FROM tick_snapshots WHERE captured_at <= ? AND captured_at >= ? "
                         "ORDER BY captured_at DESC LIMIT 1",
                         (store.iso(now), store.iso(to_utc(now) - TASK_SNAPSHOT_AGE))).fetchone()
@@ -761,15 +860,23 @@ def _connect_inputs(conn, night: str, cfg: dict, now: datetime, calendar_fn) -> 
         inp["calendar_error"] = 1
         events = []
     n = 0
+    shown = []
     for e in events:
         if _restricted(e.get("lane"), e.get("local_only")):
             inp["hidden"].append(e)
             inp["work_excluded"] += 1
             continue
         n += 1
+        shown.append(e)
         inp["calendar"].append({**e, "ref": f"E{n}", "key": str(e.get("ref") or f"event:{n}")})
+    # Free evenings come from the shown events only, and only while no hidden (WORK / local-only) event changes any
+    # of them: deriving them around a hidden event would show which evening it is on, and ignoring it would call a
+    # taken evening free. Otherwise no evening is claimed (availability unknown, like a calendar error).
+    evenings = _free_evenings(shown, tomorrow, int(k["calendar_days"]))
+    if evenings != _free_evenings(events, tomorrow, int(k["calendar_days"])):
+        inp["evenings_withheld"], evenings = 1, []
     if not inp["calendar_error"]:
-        for i, d in enumerate(_free_evenings(events, tomorrow, int(k["calendar_days"])), 1):
+        for i, d in enumerate(evenings, 1):
             inp["free_evenings"].append({"lane": "personal", "ref": f"V{i}", "key": f"evening:{d}", "date": d,
                                          "text": ""})
     inp["patterns"] = []
@@ -784,6 +891,37 @@ def _connect_inputs(conn, night: str, cfg: dict, now: datetime, calendar_fn) -> 
     except Exception:  # noqa: BLE001 — patterns never fail the stage
         inp["patterns"] = []
     return inp
+
+
+def _may_leave(x: dict) -> bool:
+    """A Hermes route needs an explicit personal / business lane; an item without one counts as WORK. An item whose
+    words hold what Ruby recognises as a secret stays here too."""
+    return x.get("lane") in ("personal", "business") and not x.get("local_only") and not x.get("pointer_only") and \
+        not any(secrets.contains(x[k]) for k in ("text", "title", "category", "due") if isinstance(x.get(k), str))
+
+
+def _keep_shareable(conn, inp: dict) -> None:
+    """For a Hermes route: move every input that may not leave this computer to ``hidden`` (validator context only),
+    on top of the WORK / local-only filter above. A hidden event withholds the free evenings, as its timing would show
+    in them."""
+    for group in HOSTED_GROUPS:
+        kept = []
+        for x in inp[group]:
+            ok = _may_leave(x)
+            if ok and group == "candidates":
+                row = conn.execute("SELECT source FROM candidates WHERE id = ?", (int(x["ref"][1:]),)).fetchone()
+                ok = row is not None and (row["source"] in HOSTED_SOURCES or row["source"].startswith("ext:"))
+            if ok:
+                kept.append(x)
+                continue
+            inp["hidden"].append(x)
+            inp["work_excluded"] += 1
+            if group == "calendar":
+                inp["evenings_withheld"], inp["free_evenings"] = 1, []
+        inp[group] = kept
+    shown = {x["ref"] for group in HOSTED_GROUPS for x in inp[group]}
+    inp["patterns"] = [p for p in inp["patterns"] if set(p["refs"]) <= shown
+                       and learn.may_leave(patterns.get(conn, p["id"]))]
 
 
 def _render(inp: dict, night: str) -> dict:
@@ -835,6 +973,47 @@ def _check_due(v) -> str | None:
     return v.strip()
 
 
+def _provenance(conn, kind: str, x: dict) -> tuple[str | None, bool]:
+    """``(source, from a conversation)`` of one cited connect input, as stored. The source is None when the store does
+    not say where the content came from: an inferred fact only records how Ruby read it (a memory file, a
+    conversation, another profile), not which system that text was repeating, and a commitment check-in repeats an
+    item seen elsewhere. The user's own answer is its own source."""
+    if kind == "task":
+        return "todoist", False
+    if kind == "calendar":   # events and the free evenings computed from them
+        return "calendar", False
+    if kind == "candidate":
+        row = conn.execute("SELECT source FROM candidates WHERE id = ?", (int(x["key"].split(":")[1]),)).fetchone()
+        source = row["source"] if row is not None else ""
+        known = source in GROUP_SOURCES or source.startswith(INTAKE_PREFIX)
+        return source if known else None, source == "session_scan"
+    row = learned.get(conn, x["id"])
+    if row is not None and row["source"] == "answer":
+        return "answer", False
+    refs = _refs(row) if row is not None else []
+    # a merged fact keeps its first source and only its latest evidence: a dropped ref may have been a conversation
+    return None, row is None or row["source"] == "session" or len(refs) < (row["evidence_count"] or 1) or \
+        any(str(r).startswith("session:") for r in refs)
+
+
+def _corroborated(conn, cited: list, groups: list[list[str]]) -> bool:
+    """With ``connect.source_groups``: do two cited inputs of different kinds come from separate sources? A group is
+    one source; a source in no group is its own. An input whose source is not recorded might come from any group, so
+    it backs up only an ungrouped source, and never the conversation it was learned from."""
+    group = {name: i for i, names in enumerate(groups) for name in names}
+    seen = [(kind, *_provenance(conn, kind, x)) for kind, x in cited]
+    for i, (kind_a, a, talk_a) in enumerate(seen):
+        for kind_b, b, talk_b in seen[:i]:
+            if kind_a == kind_b or (talk_a and talk_b) or (a is None and b is None):
+                continue
+            if a is None or b is None:
+                if (a or b) not in group:
+                    return True
+            elif group.get(a, a) != group.get(b, b):
+                return True
+    return False
+
+
 def stage_connect(conn, night: str, cfg: dict, now: datetime, ctx: dict) -> dict:
     """Two-phase: read inputs + one router call here (no writes); ``apply`` (run by the caller inside the stage
     transaction) stores the accepted candidates. Returns status / reason / counts / tokens / apply."""
@@ -847,22 +1026,28 @@ def stage_connect(conn, night: str, cfg: dict, now: datetime, ctx: dict) -> dict
         return {"status": "skipped", "reason": ctx["gate"]}
     k, budget_cfg = cfg["connect"], cfg["stages"]["connect"]
     inp = _connect_inputs(conn, night, cfg, now, ctx.get("calendar_fn"))
+    hosted = ctx.get("hosted")
+    if hosted:
+        _keep_shareable(conn, inp)
     counts = {"inputs": {"facts": len(inp["facts"]), "candidates": len(inp["candidates"]),
                          "tasks": len(inp["tasks"]),
                          "calendar": len(inp["calendar"]), "free_evenings": len(inp["free_evenings"]),
                          "work_excluded": inp["work_excluded"], "calendar_error": inp["calendar_error"],
-                         "dropped_budget": 0},
+                         "evenings_withheld": inp["evenings_withheld"], "dropped_budget": 0},
               "proposed": 0, "stored": 0, "duplicates": 0, "rejected": {},
               "actions": {"stored": 0, "rejected": {}}}
     max_out = int(router.cfg.get("max_tokens", 1024))
-    user, dropped = _fit(inp, night, input_char_budget(budget_cfg["tokens"], max_out))
+    user, dropped = _fit(inp, night, learn.message_budget(router, input_char_budget(budget_cfg["tokens"], max_out)))
     counts["inputs"]["dropped_budget"] = dropped
     if not (inp["facts"] or inp["candidates"]) or sum(len(inp[x]) for x in ("facts", "candidates", "tasks",
                                                                             "calendar", "free_evenings")) < 2:
         return {"status": "skipped", "reason": "no_inputs", "counts": counts}
-    messages = [{"role": "system", "content": CONNECT_SYSTEM}, {"role": "user", "content": user}]
+    system = CONNECT_SYSTEM + learn.reply_shape(router, "candidates", CONNECT_SCHEMA)
+    messages = [{"role": "system", "content": system}, {"role": "user", "content": user}]
+    route_kw = {"purpose": hosted, "restricted": bool(set(json.loads(user)) - HOSTED_SECTIONS) or not all(
+        _may_leave(x) for group in HOSTED_GROUPS for x in inp[group])} if hosted else {}
     res = router.complete(messages, CONNECT_SCHEMA, schema_name="ruby_dream_connect",
-                          deadline_s=max(0.0, float(ctx["deadline_s"]())), transport_retries=1)
+                          deadline_s=max(0.0, float(ctx["deadline_s"]())), transport_retries=1, **route_kw)
     tokens = (res.tokens_in or 0) + (res.tokens_out or 0)
     counts.update(model=res.model, latency_ms=res.latency_ms, wait_ms=res.wait_ms,
                   over_budget=tokens > int(budget_cfg["tokens"]))
@@ -872,6 +1057,10 @@ def stage_connect(conn, night: str, cfg: dict, now: datetime, ctx: dict) -> dict
         counts["attempts"] = res.attempts
     if res.outcome == "invalid_output":
         return {"status": "failed", "reason": "invalid_output", "counts": counts, "tokens": tokens}
+    if hosted and res.outcome != "ok":   # never a retry reason: Hermes may already have delivered the request
+        why = learn.route_reason(res)
+        return {"status": "skipped" if why.startswith("refused:") else "failed", "reason": why, "counts": counts,
+                "tokens": tokens}
     if res.outcome in ("busy_timeout", "offline", "model_missing"):
         return {"status": "skipped", "reason": res.outcome, "counts": counts, "tokens": tokens}
     if res.outcome != "ok" or not isinstance(res.data, dict):
@@ -894,6 +1083,9 @@ def stage_connect(conn, night: str, cfg: dict, now: datetime, ctx: dict) -> dict
             reject("unknown_ref")
             continue
         if len(refs) < 2 or len({by_ref[r][0] for r in refs}) < 2:
+            reject("single_source")
+            continue
+        if k["source_groups"] and not _corroborated(conn, [by_ref[r] for r in refs], k["source_groups"]):
             reject("single_source")
             continue
         raw = p.get("text") or ""
@@ -932,22 +1124,25 @@ def stage_connect(conn, night: str, cfg: dict, now: datetime, ctx: dict) -> dict
         accepted.append({
             "item_ref": item_ref, "lane": lane,
             "kind": kind_key(p.get("kind"), None) if p.get("kind") else "connection", "text": text,
-            "due": _check_due(p.get("due")), "confidence": float(p.get("confidence") or 0),
+            "due": None,  # a proposed slot is not a due date
+            "confidence": float(p.get("confidence") or 0),
             "payload": {"refs": keys, "fact_ids": [by_ref[r][1]["id"] for r in refs if by_ref[r][0] == "fact"],
                         "night": night, "proposed_action": stored_action,
                         "pattern_ids": [pp["id"] for pp in inp.get("patterns", []) if set(pp["keys"]) & set(keys)]}})
 
     _, wend = window_bounds(night, cfg)
-    expires = store.iso(to_utc(now) + timedelta(days=float(k["candidate_ttl_days"])))
+    expires = to_utc(now) + timedelta(days=float(k["candidate_ttl_days"]))
 
     def apply() -> dict:
         stored = 0
         for a in accepted:
+            slot = evening_cutoff(a["payload"]["refs"], a["text"])
+            until = min(expires, to_utc(slot)) if slot else expires
             cur = conn.execute(
                 "INSERT OR IGNORE INTO candidates(item_ref, lane, source, trigger, status, not_before, expires_at, "
                 "payload, created_at, kind, text, due, confidence, local_only) "
                 "VALUES (?,?,?,'dream_connect','open',?,?,?,?,?,?,?,?,0)",
-                (a["item_ref"], a["lane"], SOURCE, store.iso(wend), expires, json.dumps(a["payload"], sort_keys=True),
+                (a["item_ref"], a["lane"], SOURCE, store.iso(wend), store.iso(until), json.dumps(a["payload"], sort_keys=True),
                  store.iso(now), a["kind"], a["text"], a["due"], a["confidence"]))
             stored += cur.rowcount
         return {"stored": stored, "duplicates": len(accepted) - stored}
@@ -1000,12 +1195,13 @@ def stage_prepare(conn, night: str, cfg: dict, now: datetime) -> dict:
     t_lo, _ = _day(tomorrow.isoformat())
     _, hi = _day(night)
     kinds = usefulness(conn, store.iso(datetime.fromisoformat(hi) - timedelta(days=int(p["usefulness_days"]))), hi)
-    rows = conn.execute("SELECT id, lane, kind, item_ref, due, confidence, source FROM candidates WHERE status = 'open' "
+    rows = conn.execute("SELECT id, lane, kind, item_ref, due, confidence, source, payload FROM candidates WHERE status = 'open' "
                         "AND (source IN ('session_scan', ?) OR intake_source IS NOT NULL) "
-                        "AND (expires_at IS NULL OR expires_at > ?)", (SOURCE, t_lo)).fetchall()
+                        "AND (expires_at IS NULL OR expires_at > ?) AND " + open_items.open_sql(),
+                        (SOURCE, t_lo, t_lo)).fetchall()
     scored = []
     for r in rows:
-        d = _due_date(r["due"])
+        d = _due_date(schedule_evidence.candidate_due(r))
         if d is None:
             s = 1.0
         else:
@@ -1191,14 +1387,22 @@ def _make_router(data: Path):
     return router_mod.Router(rcfg, gpu_lease=router_mod.file_gpu_lease(lease))
 
 
-def _gate(router, lease_fn, deadline: float, clock, sleep, poll: float, offline_grace_s: float | None = None
-          ) -> tuple[str, str | None, int]:
-    """-> (ready | offline | model_missing | busy, reason, wait_ms). Never sends a request. S14.3: an offline router is
+def _wait(router, idle_policy: str):
+    """``(wait, state)``: the router wait this night uses, and what its ``ok`` means. Only ``ready`` says idle."""
+    if getattr(router, "hermes", None) is not None or (idle_policy == "available" and getattr(router, "local", False)):
+        return router.wait_available, "available"
+    return router.wait_ready, "ready"
+
+
+def _gate(router, lease_fn, deadline: float, clock, sleep, poll: float, offline_grace_s: float | None = None,
+          idle_policy: str = "proven") -> tuple[str, str | None, int]:
+    """-> (ready | available | offline | model_missing | busy, reason, wait_ms). Never sends a request. S14.3: an offline router is
     re-polled for ``offline_grace_s`` (then the database stages run; the model stages re-gate on their own)."""
     if router is not None:
-        res = router.wait_ready(deadline, offline_grace_s=offline_grace_s)
+        wait, state = _wait(router, idle_policy)
+        res = wait(deadline, offline_grace_s=offline_grace_s)
         if res.outcome == "ok":
-            return "ready", None, res.wait_ms
+            return state, None, res.wait_ms
         if res.outcome == "busy_timeout":
             return "busy", res.wait_reason or res.error or "busy", res.wait_ms
         return res.outcome, res.outcome, res.wait_ms
@@ -1310,9 +1514,16 @@ def hold_blocks_core(data: Path, now: datetime | None = None, conn=None) -> bool
     return not isinstance(h, dict) or _safety_stop_since(data, h.get("since") or h.get("set_at"), conn)
 
 
+_NO_HOST = object()   # ``run`` was not told about a Hermes host (the plain cron entry), as opposed to ``None``
+
+
 def run(now: datetime | None = None, *, router=None, calendar_fn=None, clock=None, sleep=None, runner=None,
-        gpu_lease=None, sessions_fn=None) -> dict:
-    """Standalone cron entry: the whole fire (window, night, stage days) runs on the user's day shape zone."""
+        gpu_lease=None, sessions_fn=None, host=_NO_HOST) -> dict:
+    """Standalone cron entry: the whole fire (window, night, stage days) runs on the user's day shape zone.
+
+    A saved task choice holds the night: the dream reads Todoist / Reminders records from tick snapshots up to
+    ``TASK_SNAPSHOT_AGE`` old and learns from them for longer, and those come from the task manager the choice
+    replaced. A saved model choice holds it too, unless the user gave the dream its own permission for that route."""
     now = now or _now()
     from . import controls
     from . import provider_runtime
@@ -1320,14 +1531,42 @@ def run(now: datetime | None = None, *, router=None, calendar_fn=None, clock=Non
         roles = provider_runtime.saved_roles(paths.data_dir())
     except (OSError, ValueError):
         return {"outcome": "held"}
-    if "model" in roles or "tasks" in roles:
+    if "tasks" in roles:
         return {"outcome": "held"}
+    if "model" in roles:
+        return _hermes_run(now, host, calendar_fn=calendar_fn, clock=clock, sleep=sleep, runner=runner,
+                           gpu_lease=gpu_lease, sessions_fn=sessions_fn)
     with controls.zone_scope(paths.data_dir(), now):
         return _run(now, router=router, calendar_fn=calendar_fn, clock=clock, sleep=sleep, runner=runner,
                     gpu_lease=gpu_lease, sessions_fn=sessions_fn)
 
 
-def _run(now: datetime, *, router, calendar_fn, clock, sleep, runner, gpu_lease, sessions_fn) -> dict:
+def _hermes_run(now: datetime, host, **kw) -> dict:
+    """One fire with a saved model choice. Without the dream's own permission: ``held``, and nothing else runs or is
+    written. With it, the model stages use exactly that Hermes route or record why not. ``needs_host``: only the
+    ``ruby_model`` plugin can supply the model (:func:`main` asks it)."""
+    from . import controls, hermes_model, model_binding, provider_runtime
+    data = paths.data_dir()
+    if not model_binding.overnight_granted(data):
+        return {"outcome": "held"}
+    with controls.zone_scope(data, now):
+        if hold_blocks_core(data, now):
+            return {"outcome": "held"}
+        try:
+            phase = night_of(now, load_config(data))[1]
+        except ConfigError:
+            phase = "in"                                # ``_run`` records the invalid configuration
+        if phase == "before":
+            return {"outcome": "not_in_window"}
+        if host is _NO_HOST:
+            return {"outcome": "needs_host"}
+        router, refusal = provider_runtime.overnight_router(
+            data, host, stopped=lambda: hold_blocks_core(data) or "tasks" in provider_runtime.saved_roles(data))
+        route = {"purpose": hermes_model.OVERNIGHT, "error": f"provider:model:{refusal}" if refusal else None}
+        return _run(now, router=router, route=route, **kw)
+
+
+def _run(now: datetime, *, router, calendar_fn, clock, sleep, runner, gpu_lease, sessions_fn, route=None) -> dict:
     clock = clock or time.monotonic
     sleep = sleep or time.sleep
     data = paths.data_dir()
@@ -1374,7 +1613,8 @@ def _run(now: datetime, *, router, calendar_fn, clock, sleep, runner, gpu_lease,
             return {"outcome": "in_flight", "night": night}
         try:
             out = _fire(conn, data, cfg, night, now, router=router, calendar_fn=calendar_fn, clock=clock,
-                        sleep=sleep, runner=runner or subprocess_runner, gpu_lease=gpu_lease, sessions_fn=sessions_fn)
+                        sleep=sleep, runner=runner or subprocess_runner, gpu_lease=gpu_lease, sessions_fn=sessions_fn,
+                        route=route)
         finally:
             store.release_lease(conn, LEASE_NAME, holder)
             _rollup(conn, data, now)
@@ -1384,7 +1624,7 @@ def _run(now: datetime, *, router, calendar_fn, clock, sleep, runner, gpu_lease,
 
 
 def _fire(conn, data: Path, cfg: dict, night: str, now: datetime, *, router, calendar_fn, clock, sleep, runner,
-          gpu_lease, sessions_fn=None) -> dict:
+          gpu_lease, sessions_fn=None, route=None) -> dict:
     t0 = clock()
 
     def cur() -> datetime:
@@ -1401,8 +1641,8 @@ def _fire(conn, data: Path, cfg: dict, night: str, now: datetime, *, router, cal
     def result(outcome: str, **extra) -> dict:
         return {"outcome": outcome, "night": night, **extra}
 
-    router_error = None
-    if router is None and (data / router_mod.FILE_NAME).exists():
+    router_error = route["error"] if route else None
+    if router is None and route is None and (data / router_mod.FILE_NAME).exists():
         try:
             router = _make_router(data)
         except router_mod.ConfigError:
@@ -1418,7 +1658,8 @@ def _fire(conn, data: Path, cfg: dict, night: str, now: datetime, *, router, cal
     # Start gate: Ruby's GPU lease free + router idle, bounded by start_wait_s, the fire budget and the window end.
     deadline = max(0.0, min(float(cfg["start_wait_s"]), window_left(), fire_left()))
     gate, why, wait_ms = _gate(router, gpu_lease, deadline, clock, sleep, float(cfg["poll_interval_s"]),
-                               float(jcfg.get("offline_grace_s", judge.DEFAULTS["offline_grace_s"])))
+                               float(jcfg.get("offline_grace_s", judge.DEFAULTS["offline_grace_s"])),
+                               cfg["idle_policy"])
     if gate == "busy":
         if window_left() <= 0:
             _set_run(conn, night, cur(), status="skipped", reason="window_closed", attempt=True, wait_ms=wait_ms,
@@ -1431,7 +1672,7 @@ def _fire(conn, data: Path, cfg: dict, night: str, now: datetime, *, router, cal
 
     ran = 0
     ctx = {"router": router, "router_error": router_error, "gate": gate, "calendar_fn": calendar_fn, "jcfg": jcfg,
-           "sessions_fn": sessions_fn, "data": data, "fire_at": now}
+           "sessions_fn": sessions_fn, "data": data, "fire_at": now, "hosted": route["purpose"] if route else None}
     try:  # S13: shipped pattern packs, once each (re-validated)
         patterns.ensure_packs(conn, now)
     except Exception:  # noqa: BLE001
@@ -1472,6 +1713,9 @@ def _fire(conn, data: Path, cfg: dict, night: str, now: datetime, *, router, cal
             if row["status"] == "running":
                 _finish_stage(conn, night, key, cur(), "interrupted", "crash")
             continue
+        if route is not None:   # the permission covers Ruby's own two model stages, not commands Ruby cannot check
+            _finish_stage(conn, night, key, cur(), "skipped", "hermes_route")
+            continue
         if paths.hold_path(data).exists():   # R5: ANY HOLD (the UI pause included) holds external stages
             _set_run(conn, night, cur(), status="held", reason="HOLD:ui_pause" if ui_pause(data, cur()) else "HOLD")
             return result("held")
@@ -1506,6 +1750,23 @@ def _fire(conn, data: Path, cfg: dict, night: str, now: datetime, *, router, cal
                           None if code == 0 else "exit_code", duration_ms=dur, exit_code=code)
         ran += 1
 
+    if not paths.hold_path(data).exists():  # Beta 15+: opt-in overnight research/scans/expiry (no-op when off)
+        try:
+            from . import autonomy_loop, autonomy_mode, snapshot
+            from .collectors import config as collector_config
+            dream_records = None
+            if autonomy_mode.load(data)["opportunity_scans"] == "on":
+                try:
+                    # Always use collector_config.load() so planning firewall & disconnect holds are enforced
+                    ccfg = collector_config.load(Path(data))
+                    if ccfg is not None:
+                        dream_records = snapshot.build(ccfg, cur()).get("records")
+                except Exception:  # noqa: BLE001
+                    dream_records = None
+            autonomy_loop.dream_step(data, records=dream_records, now=cur())
+        except Exception:  # noqa: BLE001 — never fails a dream run
+            pass
+
     retry = _retry_rows(conn, night)
     if retry:   # G1: not terminal while the window is open; the next fire >= retry_interval_s later retries them only
         why = _retry_why(retry)
@@ -1517,8 +1778,22 @@ def _fire(conn, data: Path, cfg: dict, night: str, now: datetime, *, router, cal
     bad = conn.execute(f"SELECT count(*) FROM dream_stages WHERE night = ? AND status IN "
                        f"({','.join('?' * len(STAGE_BAD))})", (night, *STAGE_BAD)).fetchone()[0]
     status = "partial" if bad else "done"
-    _set_run(conn, night, cur(), status=status, reason=None, finished=True)
+    why = _route_stop(conn, night) if route is not None else None
+    if why is not None:
+        status = "partial"
+    _set_run(conn, night, cur(), status=status, reason=why, finished=True)
     return result(status)
+
+
+def _route_stop(conn, night: str) -> str | None:
+    """Why a Hermes route did not finish this night's model work (``model:<code>``: a limit, a refusal, a host error),
+    from the stage rows, so ``dream status`` names it on the run itself."""
+    for name in MODEL_STAGES:
+        row = _stage_row(conn, night, name)
+        code = ((row["reason"] if row is not None else None) or "").removeprefix(LEARN_MODEL_PENDING)
+        if code.startswith(("refused:", "provider:", "router:")):
+            return LEARN_MODEL_PENDING + code
+    return None
 
 
 def _run_stage(conn, night: str, name: str, cfg: dict, cur, clock, ctx: dict, window_left, fire_left) -> None:
@@ -1541,9 +1816,10 @@ def _run_stage(conn, night: str, name: str, cfg: dict, cur, clock, ctx: dict, wi
             # seconds, so wait for readiness again up to the dream's wait window (start_wait_s) and this stage's
             # deadline. The result is shared with later stages (the outer ctx). F8: on a G1 retry an offline router
             # is re-polled for RETRY_MODEL_WAIT_S only, once per fire (a busy router is still waited on as before).
-            res = ctx["router"].wait_ready(max(0.0, min(float(cfg["start_wait_s"]), deadline_s())),
-                                           offline_grace_s=RETRY_MODEL_WAIT_S if retrying else None)
-            ctx["gate"] = {"ok": "ready", "busy_timeout": "busy"}.get(res.outcome, res.outcome)
+            wait, state = _wait(ctx["router"], cfg["idle_policy"])
+            res = wait(max(0.0, min(float(cfg["start_wait_s"]), deadline_s())),
+                       offline_grace_s=RETRY_MODEL_WAIT_S if retrying else None)
+            ctx["gate"] = {"ok": state, "busy_timeout": "busy"}.get(res.outcome, res.outcome)
             ctx["retry_regated"] = ctx.get("retry_regated") or retrying
             regate = {"outcome": res.outcome, "polls": res.polls, "wait_ms": res.wait_ms,
                       "offline_retries": res.offline_retries}
@@ -1572,6 +1848,9 @@ def _run_stage(conn, night: str, name: str, cfg: dict, cur, clock, ctx: dict, wi
             if tries or (status == "skipped" and reason in RETRY_REASONS) or \
                     (reason or "").startswith(LEARN_MODEL_PENDING):   # G1: counts only
                 counts["retry"] = {"attempts": tries + 1, "last_attempt_at": store.iso(ctx.get("fire_at") or cur())}
+            if name == "learn" and reason is None and ctx.get("hosted"):   # terminal tonight, but never silent
+                why = counts["model"].get("error") or (ctx["router_error"] and counts["model"].get("skipped"))
+                reason = f"{LEARN_MODEL_PENDING}{why}" if why and why != "disabled" else None
         else:
             counts, status, reason, tokens = fn(conn, night, cfg, cur()), "done", None, None
             if prev is not None and prev["status"] == "done":   # F3: prepare recomputed after a successful retry
@@ -1641,6 +1920,7 @@ def plan(now: datetime, data: Path) -> dict:
 
 
 def _plan(now: datetime, data: Path) -> dict:
+    from . import model_binding
     cfg = load_config(data)
     night, phase = night_of(now, cfg)
     conn = store.open_existing(data) if paths.db_path(data).exists() else None
@@ -1667,11 +1947,14 @@ def _plan(now: datetime, data: Path) -> dict:
             "retry_pending": [s for s in STAGES if s in retry],
             "external_stages": [e["name"] for e in cfg["external_stages"]],
             "external_pending": [e["name"] for e in cfg["external_stages"] if f"ext:{e['name']}" not in done],
-            "gpu_lease_held": gpulease.held(lease_path, now), "router_configured": router_ok}
+            "gpu_lease_held": gpulease.held(lease_path, now), "router_configured": router_ok,
+            "hermes_permission": model_binding.overnight_granted(data)}
 
 
 def main() -> int:
-    run()
+    if run()["outcome"] == "needs_host":
+        from . import hermes_host
+        return hermes_host.dream_main()
     return 0  # silent: never print; errors raise -> non-zero exit -> cron failure alert
 
 

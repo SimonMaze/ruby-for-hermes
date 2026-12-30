@@ -16,8 +16,8 @@ pull request. Security problems go through [SECURITY.md](SECURITY.md), not publi
 - **Never weaken a test to hide a failure.** Skips need a stated reason (for example "Hermes agent not present").
 - **Standard library only** at runtime in `core/` (`requires-python >= 3.11`), with the exceptions listed under
   "Dependencies" in [core/README.md](core/README.md). They all come from Hermes' own Python: `rubyctl.py` needs the
-  cron store API and PyYAML, look-up-only questions (`ruby/asks.py`) need PyYAML, and the Ideas engine needs Hermes'
-  cron module. Don't add another third-party import.
+  cron store API and a YAML reader (PyYAML or `ruamel.yaml`), look-up-only questions (`ruby/asks.py`) need that YAML
+  reader, and the Ideas engine needs Hermes' cron module. Don't add another third-party import.
 - **Lane names.** The protected work lane is `work` in code, settings and protocol, and `WORK` in labels. Keep the
   two components consistent.
 
@@ -40,13 +40,30 @@ rm -rf "$ROOT"
 
 Notes:
 
-- `RUBY_NO_NETWORK=1` is a marker the harnesses pass along; the tests are offline because every transport is
-  injected, not because Ruby's runtime reads that variable.
+- Keep `ROOT` outside `~/.hermes`. The practice travel tool refuses any folder inside a Hermes home, so with a temp
+  directory in there the `tests/test_b9_*.py` tests fail with `sim:unsafe_dir`.
+- `RUBY_NO_NETWORK=1` makes Ruby's Hermes, local-model and TickTick routes refuse before anything is opened. While a test
+  runs, `tests/conftest.py` lifts it inside the test process, because the tests inject their own transports. Instead it
+  refuses `connect`, `connect_ex` and `sendto` to any other machine, and to port 18080 on this one (the port in Ruby's
+  examples, where a real model server may be listening) unless the test opened that port itself.
+- Programs a test starts with `subprocess` get `RUBY_NO_NETWORK=1` unless the test sets the variable itself. They don't
+  have the connection guard, and neither do `multiprocessing` children, which don't get the variable either.
+- The guard is a safety net, not a sandbox. It doesn't stop name lookups, other ports on this computer, or module-wide
+  and session-wide fixtures, which run before it.
+- The checkout's `venv/` needs `pytest` and PyYAML. A current Hermes keeps its own environment outside the checkout and
+  installs neither, so make a separate clone for testing and give it one:
+  `UV_PROJECT_ENVIRONMENT=venv uv sync --frozen --group dev --group test --python 3.14`, then
+  `uv pip install --python venv/bin/python pyyaml` (`venv\Scripts\python.exe` on Windows).
+- Two tests in `tests/test_loop_journey.py` and a few others compare with an older commit. They skip in a source
+  archive or a shallow clone.
 - Tests that drive `rubyctl.py` need Hermes' cron store API and skip without `HERMES_AGENT_DIR` (with `HOME` pointing
   at the disposable directory, the default location is not found). They use a fake `hermes` CLI.
 - `tests/test_rubyctl_plugin_cli.py` runs the real `hermes plugins enable|disable` CLI against a temporary home. It is
   left out above; drop the `--ignore` to include it.
 - `tests/test_imsg_loader.py` needs the separate iMessage platform plugin and skips without it.
+- Use `umask 022` or stricter (`077`). Mission storage refuses folders that the group can write, so with a
+  group-writable umask such as `002` many `tests/missions` tests fail. That refusal is intended.
+- On Linux, see also [docs/LINUX.md](docs/LINUX.md#running-the-offline-test-suite).
 
 The demo is also a quick end-to-end check of the tick and Daily Rhythm path. The `diff` prints nothing and exits 0
 when the output matches `demo/expected-output.txt`:

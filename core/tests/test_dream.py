@@ -568,6 +568,32 @@ def test_connect_work_inputs_never_reach_the_prompt(data_dir):
     assert cnt["inputs"]["work_excluded"] >= 3
 
 
+@pytest.mark.parametrize("hidden", [{"lane": "work"}, {"local_only": True}], ids=["work", "local_only"])
+def test_connect_free_evenings_never_show_when_a_hidden_event_is(data_dir, hidden):
+    """A WORK or local-only event is left out of the connect prompt, and so is its timing: free evenings are neither
+    derived around it (the missing evening would show where it is) nor from the shown events alone (that would call
+    a taken evening free). While a hidden event falls in an evening, the prompt is the same whichever evening it is
+    on and lists no free evening."""
+    conn = conn_(data_dir)
+    _connect_fixture(conn)
+    cfg = dream.parse_config({})
+
+    def calendar(day):
+        hidden_event = cal("h1", f"2026-11-{day}T19:00:00-05:00", title="Zephyrine late review",
+                           end=f"2026-11-{day}T20:00:00-05:00", **hidden)
+        return lambda now, days: [cal("e1", "2026-11-24T18:00:00-05:00", title="Gym class",
+                                      end="2026-11-24T19:00:00-05:00"), hidden_event]
+
+    first, second = (dream._connect_inputs(conn, NIGHT, cfg, FIRE, calendar(day)) for day in (25, 26))
+    assert dream._render(first, NIGHT) == dream._render(second, NIGHT)
+    assert first["free_evenings"] == [] and first["evenings_withheld"] == 1
+    assert "Zephyrine" not in json.dumps(dream._render(first, NIGHT))
+    # A hidden event outside the evenings says nothing about them: evenings are still offered (Gym takes the 24th).
+    daytime = dream._connect_inputs(conn, NIGHT, cfg, FIRE, _calendar)
+    assert [v["date"] for v in daytime["free_evenings"]] == [f"2026-11-{d}" for d in range(25, 31)]
+    assert daytime["evenings_withheld"] == 0
+
+
 def test_connect_uses_local_router_only(data_dir):
     (data_dir / "router.json").write_text(json.dumps({"model": MODEL, "base_url": "https://api.example.com"}))
     conn = conn_(data_dir)
@@ -924,10 +950,28 @@ def test_replay_counts_and_per_kind_usefulness(data_dir):
     conn.execute("UPDATE offers SET state = 'confirmed' WHERE id = ?", (o2,))
     out = dream.stage_replay(conn, NIGHT, dream.parse_config({}), FIRE)
     assert out["offers"] == 2 and out["deliveries"] == 1 and out["reactions"]["useful"] == 1
-    assert out["ignored"] == 1
+    assert out["ignored"] == 0 and out["weak_positive"] == 1
     assert out["kinds"]["appointment"]["useful"] == 1
-    assert out["kinds"]["calendar"]["ignored"] == 1
+    assert 0.5 < out["kinds"]["calendar"]["score"] < out["kinds"]["appointment"]["score"]
     assert json.dumps(out).find("Dentist") == -1  # counts only, never text
+
+
+def test_digest_silence_needs_confirmation_and_yields_to_explicit_feedback(data_dir):
+    conn = conn_(data_dir)
+    oid = _dream_offer(conn, [123], None, via="digest")
+
+    def score():
+        return next(iter(dream.usefulness(conn, *dream._day(NIGHT)).values()))["score"]
+
+    assert 0.5 < score() < 0.667
+    conn.execute("UPDATE digest_items SET state = 'unconfirmed'")
+    assert score() == 0.5
+    conn.execute("UPDATE digest_items SET state = 'confirmed', label = 'not_useful'")
+    store.set_feedback(conn, oid, "no_reaction", FIRE)
+    assert score() == 0.333 and dream.thumbs_down_by_fact(conn) == {123: 1}
+    store.set_feedback(conn, oid, "tune", FIRE)
+    assert score() == 0.5 and not dream.thumbs_down_by_fact(conn)
+    conn.close()
 
 
 # ---------- rollup + rubyctl ----------
@@ -1007,7 +1051,10 @@ def test_example_config_parses():
     defaults = dream.parse_config({})
     assert {k: v for k, v in cfg.items() if k != "external_stages"} == \
         {k: v for k, v in defaults.items() if k != "external_stages"}
-    assert [e["name"] for e in cfg["external_stages"]] == ["example-deep-pass"]
+    assert [e["name"] for e in cfg["external_stages"]] == ["example-deep-pass", "goal-help"]
+    goal_help = cfg["external_stages"][1]       # Ruby's optional goal help: its own entry script, about 15 minutes
+    assert goal_help["command"][-1].replace("\\", "/").endswith("/scripts/ruby_goal_fact.py")
+    assert goal_help["timeout_s"] == 900
 
 
 def test_windows_example_config_differs_only_in_its_absolute_command():

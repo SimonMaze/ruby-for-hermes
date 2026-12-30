@@ -190,7 +190,7 @@ def load_plugin(w, monkeypatch, *, package=None, with_members=True, gateway_send
     spec.loader.exec_module(mod)
     manager = H.plugins.get_plugin_manager()
     manager._discovered = True                       # no on-disk plugins in the synthetic home
-    manifest = H.PluginManifest(name="ruby_feedback", version="0.18.3", source="user",
+    manifest = H.PluginManifest(name="ruby_feedback", version="0.25.5", source="user",
                                 path=str(REPO / "plugins" / "ruby_feedback"))
     mod.register(H.PluginContext(manifest, manager))
     gateway_sends = []
@@ -257,7 +257,7 @@ def inbound(r, ev, monkeypatch, at=T1):
 
 # ---------- registered hooks ----------
 
-def test_plugin_registers_real_hermes_hooks_and_needs_one_manifest_line(world, monkeypatch):
+def test_plugin_registers_real_hermes_hooks_and_manifest_declares_them(world, monkeypatch):
     p = load_plugin(world, monkeypatch)
     mine = {n for n, cbs in p.manager._hooks.items() if any(getattr(cb, "__module__", "") == p.mod.__name__
                                                                for cb in cbs)}
@@ -267,8 +267,8 @@ def test_plugin_registers_real_hermes_hooks_and_needs_one_manifest_line(world, m
     for line in (REPO / "plugins" / "ruby_feedback" / "plugin.yaml").read_text().splitlines():
         if line.startswith("  - "):
             declared.add(line[4:].strip())
-    # parent-owned manifest: exactly one ``provides_hooks`` line is missing (``hermes plugins validate`` reports it)
-    assert mine - declared == {"post_gateway_admission"} and declared <= mine
+    # the manifest must declare exactly the hooks the code registers (``hermes plugins validate`` reports drift)
+    assert mine == declared
 
 
 # ---------- the bridge through the real gateway pipeline ----------
@@ -536,3 +536,17 @@ def test_foreign_delivery_is_exact_per_transport(world):
     assert feedback.foreign_delivery(world.conn, "c", "m", "imessage") is False
     assert feedback.foreign_delivery(world.conn, "c", "m", "telegram") is True      # telegram never binds imessage
     assert feedback.foreign_delivery(world.conn, "c", "other") is False
+
+
+def test_output_reply_admitted_once_without_agent(world, monkeypatch):
+    save_choice(world, "discord")
+    oid, anchor = deliver_channel(world, "discord")
+    load_plugin(world, monkeypatch)
+    r = runner()
+    ev = dm_event("discord", text="This was helpful!", reply_to=anchor, mid="rate-1")
+    assert inbound(r, ev, monkeypatch) is None
+    assert labels(world, oid) == [("useful", "useful", "reply")]
+    r._handle_message_with_agent.assert_not_awaited()
+    ev = dm_event("discord", text="Not useful", reply_to=anchor, mid="rate-1")
+    inbound(r, ev, monkeypatch)
+    assert labels(world, oid) == [("useful", "useful", "reply")]

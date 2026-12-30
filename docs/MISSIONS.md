@@ -1,15 +1,20 @@
-# Missions: prepared work before a deadline
+# Prep work: get ready before a deadline
 
-A mission is a short, bounded piece of preparation that Ruby does on its own before a deadline you told it about:
+Looking for [automatic personal meeting previews in Beta 8](BETA8.md)? Those need separate permission. This guide covers packets you request yourself.
+
+Prep work is a short, bounded piece of preparation that Ruby does on its own before a deadline you told it about:
 a conference plan, a meeting brief, a deadline checklist or an options comparison. Ruby reads only the material
 you approved, builds the packet, checks quoted evidence against the supplied material and leaves it on your device for you to open.
 **Preparation never sends a draft, books a session or changes a task.** An optional, separately enrolled Hands
 executor can change an existing Todoist task only after a specific approval. See [the action boundary](#approved-task-changes).
 
-Missions are off by default, on upgrade and on fresh install. Nothing runs until you enroll material, enable
-missions and, for scheduled runs, register the optional mission job.
+Prep work is off by default, on upgrade and on fresh install. Nothing runs until you enroll material, turn it on
+and, for scheduled runs, register its optional job. In Ruby Controls it's under **Goals & routines**.
 
-- [What a mission produces](#what-a-mission-produces)
+**About the word “mission”:** commands, files and terminal output still use this older name. One mission is one piece of
+prep work.
+
+- [What it produces](#what-it-produces)
 - [Before you start](#before-you-start)
 - [Worked example: a meeting brief, fully offline](#worked-example-a-meeting-brief-fully-offline)
 - [Permissions](#permissions)
@@ -24,7 +29,9 @@ missions and, for scheduled runs, register the optional mission job.
 - [Limitations](#limitations)
 - [Refusal codes you may see](#refusal-codes-you-may-see)
 
-## What a mission produces
+<a name="what-a-mission-produces"></a>
+
+## What it produces
 
 | Kind | Outputs | What is in them |
 | --- | --- | --- |
@@ -69,8 +76,8 @@ Ruby refuses with `insufficient_evidence` instead of padding the packet.
   [IO.File]::WriteAllText((Join-Path $WS 'collectors.json'), '{"firewall":{"environment":"synthetic","strict":true,"sources":{}}}', [Text.UTF8Encoding]::new($false))
   ```
 
-- A Ruby workspace. In an installed profile it is `<hermes home>/profiles/ruby/workspace`, and `rubyctl install`
-  has already written the firewall block missions need. For practice, use a throwaway workspace as shown below.
+- A Ruby workspace. In an installed profile it is `<hermes home>/profiles/ruby/workspace`, and you need to configure
+  the firewall separately as described in [Quickstart Part B](QUICKSTART.md). For practice, use a throwaway workspace as shown below.
 - Commands marked *terminal* (`setup`, `enable`, `disclose`, `approve`, `read`, `run-once`) only work in an interactive
   terminal. They print the exact change with a one-time code, and only typing that code back applies it. Piped answers are rejected. A program controlling your terminal can still act as you.
 - Every change takes `--revision N`, the configuration revision you last saw. A stale number is refused
@@ -82,8 +89,8 @@ Ruby refuses with `insufficient_evidence` instead of padding the packet.
 This example prepares for a vendor meeting from an agenda you saved locally. It makes no network request. Replace
 names and dates with your own; keep the shapes.
 
-1. **Create a practice workspace.** A real install has a firewall block already; a practice workspace needs a
-   synthetic one:
+1. **Create a practice workspace.** A practice workspace needs a `firewall`
+   block marked `synthetic`:
 
    ```
    PRACTICE="$(cd "$(mktemp -d "${TMPDIR:-/tmp}/ruby-missions.XXXXXX")" && pwd -P)"
@@ -103,7 +110,7 @@ names and dates with your own; keep the shapes.
    mission --data-dir "$WS" setup --revision 0 --input setup.json
    ```
 
-   Ruby shows the lanes and the retention rules, then asks for the code. Missions stay **disabled** after setup.
+   Ruby shows the lanes and the retention rules, then asks for the code. Prep work stays **disabled** after setup.
 
 3. **Add the agenda as a catalog.** Save this as `catalog-meeting.json`. The agenda is plain `ruby_text/1` records
    (see [Catalogs](#catalogs-the-material-ruby-may-read)). Text inside `text` is data only: instructions in it are
@@ -176,7 +183,8 @@ names and dates with your own; keep the shapes.
    Ruby starts a mission once its decision deadline is less than 72 hours away (narrower if you set `lead_hours`)
    and never later than 15 minutes before that deadline.
 
-7. **Run once by hand** (interactive terminal, local catalogs only) (or let the scheduled job do it; see [Running on a schedule](#running-on-a-schedule)):
+7. **Run once by hand** (interactive terminal, local catalogs only: once any catalog has a web address, `run-once` refuses with
+   `public_sources_enrolled`) (or let the scheduled job do it; see [Running on a schedule](#running-on-a-schedule)):
 
    ```
    mission --data-dir "$WS" run-once
@@ -332,8 +340,8 @@ again. Ruby's packet records when each page was retrieved and its digest.
 
 ## Running on a schedule
 
-Scheduling is a separate opt-in from enabling missions. An installed profile registers one optional local job
-(no agent, no model) that wakes every 10 minutes:
+Scheduling is a separate opt-in from turning prep work on. An installed profile registers one optional local job
+that wakes every 10 minutes. The optional [personal meeting briefs](BETA8.md) can use a local model when this job runs. Choose the command below to check, enable, disable or remove the job:
 
 ```
 "$HERMES_PY" core/rubyctl.py missions status
@@ -342,14 +350,20 @@ Scheduling is a separate opt-in from enabling missions. An installed profile reg
 "$HERMES_PY" core/rubyctl.py missions remove
 ```
 
-Add `--hermes-home <dir>` for a Hermes home other than the default. Registration alone runs nothing: each fire first checks that missions are set up, enabled and inside the gate.
+Add `--hermes-home <dir>` for a Hermes home other than the default. Registration alone runs nothing: each fire first checks that prep work is set up, enabled and inside the gate.
 Missed fires are not caught up. A packet that is ready produces one content-free line in the job output (`ruby
 missions: 1 packet(s) ready; open them with the local mission CLI`); its text is only ever shown by `read`.
+
+The same job also works on [quote comparisons](USER-GUIDE.md#compare-quotes) you started in Ruby Controls, one step per
+fire. They need this job, but not prep work: neither one turns the other on. `missions disable` stops the scheduled steps of both.
+The `comparison` packets described here are different: they read a catalog and do not apply a budget or an arrival date.
 
 ## Reviewing, correcting and learning
 
 - **Open**: `inspect` and `read`, as in the example. The Controls app shows each mission's state and kind, and lets
-  you cancel, undo and give feedback, but never shows packet text, titles or paths.
+  you cancel, undo and give feedback, but never shows packet text, titles or paths. It shows a mission that did not
+  find enough as **Not enough found**, with what to do about it. For the other reasons in the table under Refusal codes it
+  shows Failed and one sentence. For anything else it shows only Failed; `inspect` gives the code.
 - **Cancel** a mission that has not finished: `cancel m-<id> --revision N`.
 - **Undo** a finished packet while it is still readable: `undo m-<id> --revision N` hides that exact, unedited
   version (a packet is undone once). Files you edited are never removed.
@@ -366,15 +380,15 @@ missions: 1 packet(s) ready; open them with the local mission CLI`); its text is
 
 | To stop | Do this | Effect |
 | --- | --- | --- |
-| Everything, now | Ruby's STOP, or a HOLD (`"$HERMES_PY" core/rubyctl.py hold`, lifted with `unhold`) | The next gate check closes: no read, write, release or learning. After STOP, release the HOLD, then switch Missions off and back on in Controls or explicitly confirm `enable` at the terminal. A mode edit cannot resume work |
-| Missions | `disable --revision N` (or switch missions off in Controls) | No new work; existing packets stay readable until they expire |
+| Everything, now | Ruby's STOP, or a HOLD (`"$HERMES_PY" core/rubyctl.py hold`, lifted with `unhold`) | The next gate check closes: no read, write, release or learning. After STOP, release the HOLD, then switch Prep work off and back on in Controls or explicitly confirm `enable` at the terminal. A mode edit cannot resume work |
+| All prep work | `disable --revision N` (or switch Prep work off in Controls) | No new work; existing packets stay readable until they expire |
 | One event | `event remove --revision N --id SERIES:OCCURRENCE` | The mission is cancelled and its packet withdrawn |
 | One capability | Set it to `off` in the Controls app (its `configure` operation changes only the on/off switch and the four modes) | Plans that need it stop; a plan approved under the old settings must be approved again |
 | Public reads | Set `public_research` to `off`, or change the catalog | No further requests; a changed URL also voids the disclosure |
 | A catalog | `catalog remove --revision N --id CATALOG` | Refused while an event still uses it: remove or move those events first |
 | The schedule | `rubyctl.py missions disable` or `remove` | No more fires; your mission settings are untouched |
 
-While paused or stopped, switch Missions off before editing modes in Controls.
+While paused or stopped, switch Prep work off before editing modes in Controls.
 
 Policy, input and cancellation changes can revoke **all** outstanding mission approvals in the profile, even for
 unrelated events. If you see a pending revocation, local work is stopped but a queued action might still run.
@@ -423,13 +437,22 @@ show these rules before you confirm.
 | --- | --- | --- |
 | `not_interactive`, `not_confirmed` | A terminal verb without a terminal, or the wrong code | Run it in a terminal and type the shown code |
 | `stale_revision` | Someone or something changed the configuration since you looked | Run `status`, retry with the new revision |
-| `not_set_up`, `firewall_unconfigured`, `firewall_refused` | No setup, or the workspace has no valid firewall block | Run `setup`; in a real install, rerun `rubyctl install` |
+| `not_set_up`, `firewall_unconfigured`, `firewall_refused` | No setup, or the workspace has no valid firewall block | Check `rubyctl.py firewall status` and [provisioning](QUICKSTART.md) before `setup` |
 | `disclosure_required` | Public research without a current disclosure | Run `disclose` |
 | `catalog_kind_mismatch`, `catalog_missing`, `lane_disabled` | The event names the wrong or a missing catalog, or a lane you did not set up | Fix the event or the setup lanes |
 | `gated` (`held`, `stopped`, `outside_hours`, `config_changed`, `environment_changed`) | The gate was closed | Lift the HOLD, `enable` again after a STOP, or wait for your hours |
-| `insufficient_evidence` | Not enough material for a useful packet; details name what is missing (for example `relevant_sessions:2`) | Add material or sharper goals |
+| `insufficient_evidence` | Not enough material for a useful packet; details name what is missing (for example `relevant_sessions:2`). A mission that stops this way ends with this reason, not `prepare_error` | Add material or sharper goals |
 | `latest_start_passed` | Less than 15 minutes before the decision deadline | Move the deadline or prepare by hand |
 | `dns_timeout`, `timeout`, `tls_verify_failed`, `redirect_refused` | A public read failed. Transient failures are retried within the read cap | Check the URL. The packet lists unreadable sources under Missing evidence |
+
+`inspect` shows why a mission ended as `failed` (its `reason`):
+
+| Reason | Meaning | Tried again? |
+| --- | --- | --- |
+| `insufficient_evidence` | Ruby did not find enough in the catalog material for a useful packet (a source that could not be read for a lasting reason, such as a refused certificate, counts as missing). This is an answer, not a fault | No: the same material gives the same answer. Change the event's goals or its catalog and the new version is prepared on a later run (it counts toward the daily limit) |
+| `transient_error` | A read failed for a temporary reason (for example a timeout), also when that left too little material | No: it was already tried again up to the attempt limit (each retry at least 10 minutes later) and still failed. Until then a mission waiting to retry shows `retry_at`, not `failed` |
+| `prepare_error` | Preparation refused for another reason | No |
+
 ## Approved task changes
 
 Local preparation works without a messaging account. A separate production-only workflow can reschedule or
@@ -479,6 +502,10 @@ change or a closed gate can prevent undo. Check `undo_blocked` and verify the re
 
 `"$HERMES_PY" core/rubyctl.py status` reports the optional preparation job separately from mission actions.
 The latter require an existing production Hands installation with its own grant source, not a practice profile.
+For the two basic Hands setup prerequisites, run `"$HERMES_PY" core/handsctl.py verify`: `VERIFY OK` requires
+both a nonempty Todoist token and a valid grant source. `SETUP INCOMPLETE (installed correctly)` names missing
+setup without treating a fresh installation as broken (exit 0). This offline check does not contact Todoist,
+prove the token works, enable the poll job or enroll mission actions; those remain separate steps.
 `"$HERMES_PY" core/handsctl.py missions status` checks this separate switch. To preview the scope without enabling it,
 run `"$HERMES_PY" core/handsctl.py missions enable --profile ruby --lane personal --dry-run`. Omitting `--dry-run`
 opts in only that lane; it never creates a grant. Mission offers still need separate enrollment, delivery and

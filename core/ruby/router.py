@@ -49,12 +49,13 @@
   ``api_key_env`` and ``context_limit_tokens`` must be empty / null, the llama.cpp-only knobs (``top_k``,
   ``enable_thinking``, ``models_path``, ``slots_path``) must stay at their defaults and ``allow_load_when_idle`` must be
   false or unset. Availability is ``GET /v1/models`` (the model or an alias advertised; a llama.cpp router status is
-  honoured, nothing is loaded); ``/slots`` is never called. Requests are the plain bounded chat of ``local_chat`` (no
-  ``response_format``, tools or thinking switch; the schema is enforced client-side) sent through ``local_transport``
+  honoured, nothing is loaded); ``/slots`` is never called. Requests are the plain bounded chat of ``local_chat`` with
+  the schema as ``response_format`` (no tools or thinking switch; the schema is enforced client-side too) sent through ``local_transport``
   (fixed numeric loopback, no proxy, redirect, credential or compression; bounded bodies; ``RUBY_NO_NETWORK=1``
   refused before any socket). Because a free slot cannot be proven, :meth:`Router.wait_ready` (the idle gate of the
-  judge tick, dream and scan recovery) fails closed with ``busy_timeout`` / ``idle_unprovable``; :meth:`complete` and
-  :meth:`Router.wait_available` need availability only. No fallback of any kind exists in this mode.
+  dream) fails closed with ``busy_timeout`` / ``idle_unprovable``; :meth:`complete` and
+  :meth:`Router.wait_available` (the judge tick and scan recovery) need availability only. No fallback of any kind
+  exists in this mode.
 - Beta 6 model4 explicit Hermes model route (``"client": "hermes"``; see ``hermes_model`` and docs/HERMES-MODEL.md).
   ``router.json`` names only ``model`` and ``hermes: {route, account}`` (reviewed aliases); every URL, host, key, chain,
   lease-path and llama.cpp knob must stay unset. The request goes to an in-memory ``hermes_model.HermesModel`` the
@@ -67,9 +68,17 @@
   ``wait_ready`` stays ``idle_unprovable`` unless the consent explicitly includes ``dream``. A host error is final
   (never re-sent); an answer attributed to another provider or model is ``refused:attribution_mismatch``. Refusals
   are ``error`` / ``refused:<code>``. No fallback of any kind exists in this mode.
+  Review 10 (final secret gate): on a route treated as remote every request is read by ``secrets.contains`` once more,
+  whole, exactly as it would be sent -- each message and all of them joined (:func:`holds_secret`) -- and a hit is
+  ``refused:secret_detected`` before any wait, charge or host call; nothing of the match is kept anywhere. Every hosted
+  request (check-in, daily messages, overnight dream, anything else) leaves through :meth:`Router._complete_hermes`, so
+  this rule covers all of them. The only text it does not read: a shown record's opaque identifier value, named by the
+  caller in ``opaque_ids`` (:func:`opaque_ids`: the top-level keys the "may leave" rule skips, and only a value that on
+  its own looks like a key, e.g. a recurring Google Calendar instance id).
 """
 from __future__ import annotations
 
+import html
 import http.client
 import ipaddress
 import json
@@ -85,6 +94,9 @@ FILE_NAME = "router.json"
 OUTCOMES = ("ok", "busy_timeout", "offline", "timeout", "http_error", "invalid_output", "model_missing", "error")
 MAX_TEMPERATURE = 0.5
 MAX_TOKENS_CEILING = 4096
+# F9: a per-call thinking request (the judge's) may ask for this much, so the reasoning cannot use up the answer's own
+# budget. ``router.json`` ``max_tokens`` and every call without thinking keep ``MAX_TOKENS_CEILING``.
+THINKING_TOKENS_CEILING = 2 * MAX_TOKENS_CEILING
 MAX_RESPONSE_BYTES = 2_000_000
 # S14.3: an offline poll (connect error, RemoteDisconnected, non-200 /models) is transient: re-poll with this bounded
 # backoff (capped by ``poll_interval_s`` and the time left) until the caller's deadline or offline grace runs out.
@@ -175,6 +187,7 @@ class RouterResult:
     sampler: dict = field(default_factory=dict)
     endpoint: str | None = None    # R7: label of the chain entry that answered / is ready (None = none, or no chain)
     attempts: list = field(default_factory=list)  # R7: [{endpoint, outcome, error}] in chain order (content-free)
+    cut_empty: bool = False        # #33: ``truncated`` with no answer text at all (e.g. the allowance went to thinking)
 
     def record(self) -> dict:
         """Content-free run record (never includes the parsed data)."""
@@ -356,6 +369,46 @@ def _hermes_messages_ok(messages) -> bool:
     return size <= MAX_HERMES_REQUEST_BYTES
 
 
+# Review 10: the opaque identifier keys of a record the collectors and Ruby write (``judge_tick._ID_KEYS``, the one
+# list): never user text. Masked in a hosted request only when the caller names the value and it looks like a key.
+HOSTED_ID_KEYS = frozenset(("ref", "event_id", "event_ref", "occurrence", "candidate_id", "fp", "subject_hash",
+                            "title_hash"))
+_ID_MASK = "[id]"
+
+
+def opaque_ids(records) -> frozenset:
+    """The identifier values of shown ``records`` (top level, :data:`HOSTED_ID_KEYS`) that ``secrets.contains``
+    recognises on their own -- the only text :func:`holds_secret` may leave unread."""
+    from . import secrets  # local import keeps router importable on its own
+    out = set()
+    for r in records or ():
+        if isinstance(r, dict):
+            out.update(v for k, v in r.items() if k in HOSTED_ID_KEYS and isinstance(v, str) and v
+                       and secrets.contains(v))
+    return frozenset(out)
+
+
+def _id_forms(v: str) -> set:
+    """``v`` as a request shows it: as is, in an HTML attribute, inside a JSON string (``prompt._escape_json``)."""
+    js = json.dumps(v, ensure_ascii=False)[1:-1].replace("&", "\\u0026").replace("<", "\\u003c").replace(
+        ">", "\\u003e")
+    return {v, html.escape(v, quote=True), js}
+
+
+def holds_secret(texts, ids=()) -> bool:
+    """Review 10: does ``secrets.contains`` recognise a secret in any of ``texts`` (each whole, and all joined by a line
+    break), with only the exact identifier values ``ids`` (see :func:`opaque_ids`) left unread?"""
+    from . import secrets  # local import keeps router importable on its own
+    texts = [str(t) for t in texts]
+    forms = sorted({f for v in ids or () if isinstance(v, str) and v for f in _id_forms(v)}, key=len, reverse=True)
+
+    def shown(t: str) -> str:
+        for f in forms:
+            t = t.replace(f, _ID_MASK)
+        return t
+    return any(secrets.contains(shown(t)) for t in (texts + ["\n".join(texts)] if len(texts) > 1 else texts))
+
+
 def _parse_fallbacks(cfg: dict) -> list[dict]:
     """R7: validate the ordered ``fallbacks`` list strictly. Each entry becomes a full single-endpoint config (the
     primary's sampler, lease path and allow-list; its own url / model / timeouts / key name / context limit) that is
@@ -494,6 +547,15 @@ def validate(value, schema: dict, path: str = "$") -> list[str]:
 
 _THINK = re.compile(r"<think>.*?</think>", re.S | re.I)
 _FENCE = re.compile(r"^```(?:json)?\s*(.*?)\s*```$", re.S)
+
+
+def _no_answer(content) -> bool:
+    """#33: a cut-off reply that holds no answer text: no content, only whitespace, or only thinking (closed
+    ``<think>`` blocks, or one that was still open when the reply was cut off)."""
+    if not isinstance(content, str):
+        return True
+    text = _THINK.sub("", content).strip()
+    return not text or text[:7].lower() == "<think>"
 
 
 def parse_content(content) -> object:
@@ -950,25 +1012,55 @@ class Router:
 
     def complete(self, messages: list[dict], schema: dict, schema_name: str = "ruby", deadline_s: float = 0.0, *,
                  offline_grace_s: float | None = None, transport_retries: int = 0, purpose: str | None = None,
-                 restricted: bool = True) -> RouterResult:
+                 restricted: bool = True, thinking: bool | None = None,
+                 max_tokens: int | None = None, prepare=None, opaque_ids=()) -> RouterResult:
         """One schema-constrained completion. ``offline_grace_s`` is passed to ``wait_ready``. S14.3:
         ``transport_retries`` (0 or 1) re-sends the request once after a transport error that happened *before any
         response* (RemoteDisconnected, ConnectionReset, refused, connect/first-byte timeout), after ``wait_ready``
         says ready again and only while the deadline has time left. A request the server answered (any status, any
         body, or an error tagged ``ruby_phase = "response"``) is never re-sent. ``purpose`` / ``restricted`` are read
-        by the hermes client only (the consent scope, and whether WORK / local-only content is in ``messages``)."""
+        by the hermes client only (the consent scope, and whether WORK / local-only content is in ``messages``).
+        PLAN-R3 T3 per-call override (the judge's): ``thinking`` / ``max_tokens`` replace ``enable_thinking`` /
+        ``max_tokens`` for this request only (llama.cpp client, every chain entry; the result's sampler shows what was
+        sent). The configured defaults never change. The openai-local and hermes clients have no thinking switch: an
+        override there is refused (``error`` / ``override_unsupported``) before anything is sent. F9: a call with
+        ``thinking=True`` may ask for up to ``THINKING_TOKENS_CEILING``; the chain's context-limit check counts the
+        override as before. A reply that ends with ``finish_reason`` ``length`` and no parseable answer is
+        ``invalid_output`` / ``truncated`` (any other unparseable reply stays ``unparseable``); #33: the openai-local
+        client says the same for a clean reply that stopped at ``length`` with no parseable answer (on both clients a
+        whole answer that ends at ``length`` is read as usual), and ``cut_empty`` marks a cut-off with no
+        answer text at all. The hermes client gets only the reply text from the host (no finish reason), so a cut-off
+        there stays ``unparseable``. ``prepare(endpoint,
+        messages, max_tokens)`` returns the messages to send; it is called right before every POST, after all waiting,
+        with the endpoint client that sends it. The hermes client refuses it (``override_unsupported``). Review 10:
+        ``opaque_ids`` (hermes client only) are the shown records' identifier values the final secret gate may leave
+        unread (:func:`opaque_ids`)."""
         try:
+            over = {}
+            if thinking is not None or max_tokens is not None:
+                if (thinking is not None and not isinstance(thinking, bool)) or (max_tokens is not None and (
+                        isinstance(max_tokens, bool) or not isinstance(max_tokens, int)
+                        or not 16 <= max_tokens <= (THINKING_TOKENS_CEILING if thinking is True
+                                                    else MAX_TOKENS_CEILING))):
+                    return RouterResult("error", error="override_invalid", sampler=self.sampler)
+                if self.hermes is not None or self.local:
+                    return RouterResult("error", error="override_unsupported", sampler=self.sampler)
+                over = {k: v for k, v in (("enable_thinking", thinking), ("max_tokens", max_tokens)) if v is not None}
+            if self.hermes is not None and prepare is not None:
+                return RouterResult("error", error="override_unsupported", sampler=self.sampler)
             if self.hermes is not None:
-                return self._complete_hermes(messages, schema, deadline_s, offline_grace_s, purpose, restricted)
+                return self._complete_hermes(messages, schema, deadline_s, offline_grace_s, purpose, restricted,
+                                             opaque_ids)
             retries = max(0, min(1, int(transport_retries)))
             if self.chain:
                 end = self.clock() + max(0.0, float(deadline_s))
-                need = estimate_prompt_tokens(messages) + int(self.cfg["max_tokens"])
+                need = estimate_prompt_tokens(messages) + int(over.get("max_tokens", self.cfg["max_tokens"]))
                 res = self._run_chain(end, offline_grace_s, need, lambda ep, left, grace, cap: ep._complete(
-                    messages, schema, schema_name, left, grace, retries, cap), request=True)
+                    messages, schema, schema_name, left, grace, retries, cap, over, prepare), request=True)
                 self.answered[res.endpoint or "none"] = self.answered.get(res.endpoint or "none", 0) + 1
                 return res
-            return self._complete(messages, schema, schema_name, deadline_s, offline_grace_s, retries)
+            return self._complete(messages, schema, schema_name, deadline_s, offline_grace_s, retries, None, over,
+                                  prepare)
         except Exception as exc:  # noqa: BLE001 — never raise into the tick
             return RouterResult("error", error=type(exc).__name__, sampler=self.sampler)
 
@@ -1056,22 +1148,22 @@ class Router:
         answered = res.outcome == "ok" or (request and res.outcome == "invalid_output")
         res.endpoint = label if answered else None
         res.attempts = listed
-        res.sampler = {**ep.sampler, "attempts": [dict(a) for a in listed]}
+        res.sampler = {**(res.sampler or ep.sampler), "attempts": [dict(a) for a in listed]}   # T3: as sent
         if answered:
             res.sampler["endpoint"] = label
         return res
 
     def _complete(self, messages, schema, schema_name, deadline_s, offline_grace_s=None, retries=0,
-                  busy_cap_s=None) -> RouterResult:
+                  busy_cap_s=None, over=None, prepare=None) -> RouterResult:
         if self.local:
-            return self._complete_local(messages, schema, deadline_s, offline_grace_s, retries)
+            return self._complete_local(messages, schema, schema_name, deadline_s, offline_grace_s, retries, prepare)
         end = self.clock() + max(0.0, float(deadline_s))
         res = self.wait_ready(deadline_s, offline_grace_s) if busy_cap_s is None else \
             self._wait_one(deadline_s, offline_grace_s, busy_cap_s)
-        res.sampler = self.sampler
+        res.sampler = {**self.sampler, **(over or {})}   # T3: a per-call override is what this request sends
         if res.outcome != "ok":
             return res
-        c = self.cfg
+        c = {**self.cfg, **(over or {})}
         body = {
             "model": c["model"], "messages": messages, "stream": False,
             "temperature": c["temperature"], "top_p": c["top_p"], "top_k": c["top_k"], "max_tokens": c["max_tokens"],
@@ -1080,6 +1172,8 @@ class Router:
             "chat_template_kwargs": {"enable_thinking": c["enable_thinking"]},
         }
         while True:
+            if prepare is not None:
+                body["messages"] = prepare(self, messages, int(c["max_tokens"]))
             t0 = self.clock()
             try:
                 code, doc = self._send("POST", c["base_url"] + "/v1/chat/completions", body,
@@ -1126,7 +1220,16 @@ class Router:
                 content = message.get("reasoning_content") or ""
             data = parse_content(content)
         except (KeyError, IndexError, TypeError, ValueError):
-            res.outcome, res.error = "invalid_output", "unparseable"
+            try:   # F9: the token allowance ran out before a whole answer (for example all of it went to thinking)
+                cut = doc["choices"][0].get("finish_reason") == "length"
+            except (KeyError, IndexError, TypeError, AttributeError):
+                cut = False
+            res.outcome, res.error = "invalid_output", "truncated" if cut else "unparseable"
+            if cut:
+                try:
+                    res.cut_empty = _no_answer(doc["choices"][0]["message"].get("content"))
+                except (KeyError, IndexError, TypeError, AttributeError):
+                    res.cut_empty = True
             return res
         errs = validate(data, schema)
         if errs:
@@ -1135,7 +1238,8 @@ class Router:
         res.data = data
         return res
 
-    def _complete_local(self, messages, schema, deadline_s, offline_grace_s=None, retries=0) -> RouterResult:
+    def _complete_local(self, messages, schema, schema_name, deadline_s, offline_grace_s=None, retries=0,
+                        prepare=None) -> RouterResult:
         """Beta 6 T3 openai-local completion: availability (never an idle claim), one bounded plain chat through the
         loopback transport, the strict ``local_chat`` reply check, then the same client-side JSON-schema validation
         as the llama.cpp client. The S14.3 rule is kept: at most one re-send, only after a transport error before any
@@ -1150,7 +1254,7 @@ class Router:
         try:
             url, body = local_chat.build_request(port=self.port, model=c["model"], messages=messages,
                                                  max_tokens=int(c["max_tokens"]), temperature=c["temperature"],
-                                                 top_p=c["top_p"])
+                                                 top_p=c["top_p"], schema=schema, schema_name=schema_name)
         except ValueError:
             res.outcome, res.error = "error", "request_invalid"
             return res
@@ -1158,6 +1262,15 @@ class Router:
             res.outcome, res.error = "error", "request_invalid"
             return res
         while True:
+            if prepare is not None:
+                try:
+                    _, body = local_chat.build_request(
+                        port=self.port, model=c["model"], messages=prepare(self, messages, int(c["max_tokens"])),
+                        max_tokens=int(c["max_tokens"]), temperature=c["temperature"], top_p=c["top_p"],
+                        schema=schema, schema_name=schema_name)
+                except ValueError:   # too large with the addition
+                    res.outcome, res.error = "error", "request_invalid"
+                    return res
             t0 = self.clock()
             try:
                 code, raw = self._local("POST", body, c["connect_timeout_s"], c["total_timeout_s"])
@@ -1188,7 +1301,7 @@ class Router:
             res.outcome, res.error = "http_error", f"http_{code}"
             return res
         try:
-            text = local_chat.parse_response(raw)
+            text, cut = local_chat.parse_reply(raw)
         except ValueError as exc:   # content-free category, e.g. "local_chat: tool or non-text output"
             res.outcome, res.error = "invalid_output", str(exc)[:64]
             return res
@@ -1201,8 +1314,9 @@ class Router:
         res.model = model if isinstance(model, str) and len(model) <= local_chat.MAX_MODEL_CHARS else c["model"]
         try:
             data = parse_content(text)
-        except ValueError:
-            res.outcome, res.error = "invalid_output", "unparseable"
+        except ValueError:   # #33: finish_reason length and no whole answer: cut off, as the llama.cpp client says
+            res.outcome, res.error = "invalid_output", "truncated" if cut else "unparseable"
+            res.cut_empty = cut and _no_answer(text)   # nothing is read from a partial answer
             return res
         errs = validate(data, schema)
         if errs:
@@ -1211,7 +1325,8 @@ class Router:
         res.data = data
         return res
 
-    def _complete_hermes(self, messages, schema, deadline_s, offline_grace_s, purpose, restricted) -> RouterResult:
+    def _complete_hermes(self, messages, schema, deadline_s, offline_grace_s, purpose, restricted,
+                         opaque_ids=()) -> RouterResult:
         """Beta 6 model4: one request through the injected Hermes capability (see the module docstring)."""
         from .hermes_model import Refused  # local import keeps router importable on its own
         hm, c = self.hermes, self.cfg
@@ -1229,6 +1344,9 @@ class Router:
             return refused("privacy_excluded")
         if not _hermes_messages_ok(messages):
             return refused("messages_invalid")
+        # review 10: the final secret gate -- every message, whole and joined, as it would be sent (module docstring)
+        if hm.location != "local" and holds_secret([m["content"] for m in messages], opaque_ids):
+            return refused("secret_detected")
         res = self._wait_one(deadline_s, offline_grace_s, need_idle=False)
         res.sampler = self.sampler
         if res.outcome != "ok":

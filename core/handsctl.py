@@ -6,6 +6,7 @@ import argparse
 import json
 import os
 import shutil
+import shlex
 import sqlite3
 import stat
 import sys
@@ -17,6 +18,7 @@ if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
 
 import rubyctl  # Reuse Ruby's Hermes cron API and install helpers.
+from ruby import win_io
 
 PROFILE = "ruby-hands"
 QUEUE_NAMES = ("incoming", "processing", "done", "responses", "held", "voided", "grants", "grants/used",
@@ -117,8 +119,9 @@ def _credential_present(profile: Path) -> bool:
                 if key.startswith("export "):
                     key = key[7:].strip()
                 if key == CREDENTIAL_KEY:
-                    return True
-    except OSError:
+                    value = shlex.split(line.partition("=")[2], comments=True)
+                    return len(value) == 1 and bool(value[0])
+    except (OSError, ValueError):
         return False
     return False
 
@@ -127,6 +130,7 @@ def _verify_report(home: Path) -> dict:
     P = paths(home)
     report = {"installed": P["manifest"].is_file(), "ok": False, "reasons": [],
               "credential_present": _credential_present(P["profile"]),
+              "ready": False, "grant_source_present": False, "setup_missing": [],
               "files": 0, "profile_job_count": None, "expected_profile_job_count": None}
     if not report["installed"]:
         report["reasons"].append("not installed")
@@ -200,8 +204,21 @@ def _verify_report(home: Path) -> dict:
         if not directory.is_dir() or directory.is_symlink():
             bad.append(f"queue directory missing: {name}")
 
+    # Setup is separate from installed-file health; reuse the executor's config validator.
+    from ruby.hands import executor
+    missing = []
+    if not report["credential_present"]:
+        missing.append(CREDENTIAL_KEY)
+    try:
+        report["grant_source_present"] = executor.load_config(P["workspace"])["grant_source"] is not None
+        if not report["grant_source_present"]:
+            missing.append("grant_source")
+    except (OSError, ValueError):
+        missing.append("hands.json invalid")
+    report["setup_missing"] = missing
     report["reasons"] = bad
     report["ok"] = not bad
+    report["ready"] = report["ok"] and not missing
     return report
 
 
@@ -222,7 +239,10 @@ def _print_verify(report: dict) -> int:
         print(f"profile job count {report['profile_job_count']} (baseline {baseline} + 1 = {expected})")
     print(_credential_line(report))
     if report["ok"]:
-        print("VERIFY OK")
+        if report["ready"]:
+            print("VERIFY OK")
+        else:
+            print("SETUP INCOMPLETE (installed correctly): missing " + ", ".join(report["setup_missing"]))
         return 0
     print("VERIFY FAILED:\n  " + "\n  ".join(report["reasons"]))
     return 1
@@ -566,7 +586,7 @@ def status(home: Path, as_json: bool = False) -> int:
     queue = _queue_counts(P)
     report = {
         "installed": verification["installed"],
-        "verification": {"ok": verification["ok"], "reasons": verification["reasons"]},
+        "verification": {key: verification[key] for key in ("ok", "reasons", "ready", "setup_missing")},
         "credential_present": verification["credential_present"],
         "actions": actions,
         "queue": queue,
@@ -734,7 +754,7 @@ def _write_hands_config(P: dict[str, Path], raw: dict) -> None:
             fh.write(json.dumps(raw, indent=1, sort_keys=True) + "\n")
             fh.flush()
             os.fsync(fh.fileno())
-        os.replace(temp, path)
+        win_io.replace(temp, path)
     finally:
         if temp.exists():
             temp.unlink()
@@ -905,11 +925,63 @@ def missions(home: Path, verb: str, *, profile: str | None, lanes: list[str] | N
     return 2
 
 
+def reminders(home: Path, verb: str, *, dry: bool) -> int:
+    """#37: the Hands-side permission for Apple Reminders day changes (``hands.json`` ``reminders``; absent = off,
+    the install default). ``on`` / ``off`` need an installed Hands; ``off`` removes the key, so an older Hands that
+    does not know it reads the file again. ``status`` is read-only. This never asks macOS for access and grants no
+    reading: Hands only reads the one reminder a request names, just before changing it."""
+    P = paths(home)
+    if verb not in ("status", "on", "off"):
+        print("usage: handsctl.py reminders status|on|off [--dry-run]")
+        return 2
+    try:
+        raw = _read_hands_config(P) or {}
+    except ValueError as exc:
+        print(f"REFUSED: {exc}; nothing was changed")
+        return 2
+    if verb == "status":
+        print(f"Apple Reminders day changes: {'on' if raw.get('reminders') is True else 'off'}")
+        return 0
+    if not P["manifest"].is_file():
+        print("REFUSED: ruby-hands is not installed (no manifest); nothing was changed")
+        return 2
+    if verb == "on":                   # the same shared-folder check as calendar setup (turning off always works)
+        from ruby.missions import permissions
+        try:
+            permissions.check_hermes_folders(home)
+        except permissions.SharedFolderUnsafe as exc:
+            print(f"REFUSED: the Hermes {exc.name} folder ({exc.path}) can be changed by other users of this "
+                  "computer; make it writable only by you (for example: chmod go-w on that folder). Nothing was "
+                  "changed")
+            return 2
+        except (ValueError, permissions.UnsafeStorage, OSError):
+            print("REFUSED: the Hermes folders could not be checked; nothing was changed")
+            return 2
+    new = dict(raw)
+    if verb == "on":
+        new["reminders"] = True
+    else:
+        new.pop("reminders", None)
+    if dry:
+        print(f"dry run: Apple Reminders day changes would be {verb}")
+        return 0
+    _write_hands_config(P, new)
+    print(f"Apple Reminders day changes: {verb}" + (
+        " (macOS must also allow Reminders for the ruby-hands job; Ruby changes only the day of a reminder you "
+        "replied about, and never reads your reminders here)" if verb == "on" else ""))
+    return 0
+
+
 def hands_cmd(home: Path, rest: list[str], dry: bool, as_json: bool, force: bool, activate: bool = False,
               profile: str | None = None, lanes: list[str] | None = None) -> int:
     """Dispatch a ruby-hands management command for the supplied Hermes home."""
-    usage = ("usage: handsctl.py install|upgrade|status|verify|uninstall|missions [--hermes-home HOME] [--dry-run] "
-             "[--json] [--force] [--activate]")
+    usage = ("usage: handsctl.py install|upgrade|status|verify|uninstall|missions|reminders [--hermes-home HOME] "
+             "[--dry-run] [--json] [--force] [--activate]")
+    if rest and rest[0] == "reminders":
+        if len(rest) != 2 or activate or force or profile is not None or lanes:
+            print("usage: handsctl.py reminders status|on|off [--dry-run]")
+            return 2
+        return reminders(home, rest[1], dry=dry)
     if rest and rest[0] == "missions":
         if len(rest) != 2 or activate or force:
             print("usage: handsctl.py missions status|enable|disable [--profile P --lane L] [--dry-run] [--json]")
@@ -939,7 +1011,7 @@ def hands_cmd(home: Path, rest: list[str], dry: bool, as_json: bool, force: bool
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("rest", nargs="*", help="install|upgrade|status|verify|uninstall")
-    parser.add_argument("--hermes-home", default=str(Path.home() / ".hermes"))
+    parser.add_argument("--hermes-home", default=str(rubyctl.default_hermes_home()))
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--json", dest="as_json", action="store_true")
     parser.add_argument("--force", action="store_true")
@@ -949,7 +1021,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--lane", dest="lanes", action="append", default=None,
                         help="missions enable: an origin lane (personal|business); repeat for both")
     args = parser.parse_args(argv)
-    return hands_cmd(Path(args.hermes_home).expanduser().resolve(), args.rest,
+    home = Path(args.hermes_home).expanduser().absolute()
+    reads_only = (args.rest[:1] in (["status"], ["verify"]) or args.rest[:2] == ["missions", "status"]
+                  or args.rest[:2] == ["reminders", "status"])
+    if not reads_only and (refusal := rubyctl._redirected_home(home)):   # as ``rubyctl hands``: before any path is used
+        print(refusal)
+        return 2
+    return hands_cmd(home.resolve(), args.rest,
                      args.dry_run, args.as_json, args.force, args.activate, args.profile, args.lanes)
 
 

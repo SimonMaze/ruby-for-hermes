@@ -1,0 +1,53 @@
+name: hermes-compat-matrix
+# Ruby's live paths assume a tested Hermes surface (hooks, cron store, private
+# scheduler helpers). This matrix re-checks that surface against a pinned Hermes
+# tag and main every week, so a Hermes release that breaks Ruby shows up here
+# before it breaks a user's `hermes update`.
+"on":
+  schedule:
+    - cron: "17 6 * * 1"   # Mondays ~06:17 UTC
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+jobs:
+  compat:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        hermes_ref: [v1.0.4, main]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: NousResearch/hermes-agent
+          ref: ${{ matrix.hermes_ref }}
+          path: hermes-agent
+          # full history: a shallow main clone has no tags, running_hermes_version()
+          # returns "unknown", and the requires_hermes gate goes vacuous
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+      # Hermes' lock targets 3.14. Install locked runtime dependencies, not
+      # Hermes itself (its setup.py blocks wheel builds).
+      - name: install test deps
+        run: |
+          python -m pip install uv
+          uv sync --directory hermes-agent --python 3.14 --frozen --no-install-project --no-dev
+          uv pip install --python hermes-agent/.venv/bin/python pytest pyyaml
+      - name: Hermes-facing tests
+        env:
+          RUBY_NO_NETWORK: "1"
+          HERMES_DISABLE_LAZY_INSTALLS: "1"
+        run: |
+          cd core
+          export HERMES_AGENT_DIR="$GITHUB_WORKSPACE/hermes-agent"
+          export PYTHONPATH="$HERMES_AGENT_DIR"
+          source "$HERMES_AGENT_DIR/.venv/bin/activate"
+          python -c 'from gateway.run import GatewayRunner'
+          python -c 'import sys; from ruby.compat import scheduler_problems; sys.exit("\n".join(scheduler_problems()) or 0)'
+          python -m pytest -q -rs --junitxml=compat.xml tests/test_compat.py tests/test_channel7.py tests/test_group_admin.py
+          python scripts/check_compat_workflow.py compat.xml

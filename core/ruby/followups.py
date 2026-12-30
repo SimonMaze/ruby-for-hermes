@@ -255,6 +255,15 @@ def known_busy(conn, now: datetime) -> list:
 
 
 def _update(conn, fid: int, now: datetime, **fields) -> None:
+    if fields.get("rescheduled") == 1 and fields.get("sent_at", False) is None:
+        # A reschedule reuses the live row once. Keep only the original times and
+        # receipt flags for Controls; never keep the old routing IDs or body.
+        conn.execute("CREATE TABLE IF NOT EXISTS prior_checkins("
+                     "followup_id INTEGER PRIMARY KEY, sent_at TEXT, reminded_at TEXT, "
+                     "sent_ok INTEGER NOT NULL, reminded_ok INTEGER NOT NULL)")
+        conn.execute("INSERT OR IGNORE INTO prior_checkins SELECT id, sent_at, reminded_at, "
+                     "message_id IS NOT NULL, reminder_message_id IS NOT NULL FROM followups "
+                     "WHERE id=? AND sent_at IS NOT NULL", (fid,))
     fields["updated_at"] = store.iso(now)
     conn.execute(f"UPDATE followups SET {', '.join(f'{k} = ?' for k in fields)} WHERE id = ?",
                  (*fields.values(), fid))
@@ -312,15 +321,18 @@ def _stopped(data, agreed_at) -> bool:
 # ---------- sending (shared by check-ins and the reset) ----------
 
 def send_support(conn, *, data, cfg, transport, text: str, kind: str, ref, now: datetime, item: dict | None,
-                 records: list, label: str, reply_at=None) -> dict:
+                 records: list, label: str, reply_at=None, channel_binding=None) -> dict:
     """One support text through every existing gate: live (pilot, no HOLD), the unchanged validator, credentials,
     ``caps.global_claim`` (kind ``reset`` / ``checkin`` / ``conversation``, on the profile's channel: one shared
     budget), then one send. iMessage (imsg binding): the send is journaled under ``support:<kind>:<ref>``, a HOLD that
     appears after the claim stops it and its fallback, an ambiguous result stays ``unconfirmed`` (never re-sent), a
     non-iMessage (SMS) row trips the ``wrong_recipient`` stop, and only the explicit Telegram fallback after definitive
     no-send evidence binds the reply to the Telegram chat it really went to.
+    #38: ``channel_binding`` (or the run's scoped host route) is the route; a WORK item's text goes through the route
+    that may carry it, with the exact grant read again after the claim. The profile's own iMessage: as before.
     -> {outcome: sent | unconfirmed | refused | suppressed, reason, chat_id, message_id}."""
-    from . import caps, paths, safety, sender, validate
+    import uuid
+    from . import caps, paths, safety, sender, validate, work_channels
     from .dayplan import driver
     if not driver.live_ok(data, cfg):
         return {"outcome": "suppressed", "reason": "held" if paths.hold_path(Path(data)).exists() else "not_live"}
@@ -328,16 +340,24 @@ def send_support(conn, *, data, cfg, transport, text: str, kind: str, ref, now: 
                            lane_label=label).ok
     if not ok or len(text) > sender.MAX_TEXT - 16 or "\r" in text:
         return {"outcome": "refused", "reason": "validator"}
+    carry = work_channels.carry(data, conn=conn, route=channel_binding, transport=transport)
     try:
-        creds = sender.load_credentials(paths.profile_home(Path(data)))
+        creds = (work_channels.route_credentials(carry.route) if carry.only_route
+                 else sender.load_credentials(paths.profile_home(Path(data))))
     except sender.CredentialsError:
         return {"outcome": "refused", "reason": "no_credentials"}
-    channel = "imessage" if creds.channel == "imessage" else "telegram"
-    why = caps.global_claim(conn, now, surface=SURFACE, kind=kind, ref=ref, channel=channel, reply_at=reply_at)
+    channel = ("imessage" if creds.channel == "imessage" else "telegram") if not carry.only_route else creds.channel
+    why = caps.global_claim(conn, now, surface=SURFACE, kind=kind, ref=ref, reply_at=reply_at,
+                            channel=channel if channel in ("imessage", "telegram") else None)
     if why is not None:
         return {"outcome": "suppressed", "reason": why}
     work = (item or {}).get("lane") == "work"     # R6 r2, owner decision 3: a WORK item's follow-up -> iMessage only
-    if channel == "imessage":
+    via = carry.via(work, local_only=bool((item or {}).get("local_only")))
+    if via is not None:
+        res = sender.send_on_route(via, text, transport or sender.urllib_transport, work=work,
+                                   local_only=bool((item or {}).get("local_only")), now=now, data=Path(data),
+                                   ref=f"support:{kind}:{uuid.uuid4().hex}"[:80], conn=conn)   # one attempt
+    elif channel == "imessage":
         res = sender.send_text(creds, text, transport or sender.urllib_transport, now=now, data=Path(data),
                                ref=f"support:{kind}:{ref}", conn=conn,   # refused_service stops inside send_text
                                imessage_only=work)
@@ -941,10 +961,11 @@ def forecast(conn, data, now: datetime, *, extra_due: datetime | None = None, ex
             continue
         day = to_local(tick).date().isoformat()
         on_day = [x for x in sim if to_local(x).date().isoformat() == day]
-        n_ck = conn.execute("SELECT count(*) FROM send_ledger WHERE local_date = ? AND kind = 'checkin' AND "
-                            "counted = 1 AND at <= ?", (day, known)).fetchone()[0] + len(on_day)
-        n_day = conn.execute("SELECT count(*) FROM send_ledger WHERE local_date = ? AND counted = 1 AND at <= ?",
-                             (day, known)).fetchone()[0] + len(on_day)
+        today, params = store.on_day(tick)
+        n_ck = conn.execute(f"SELECT count(*) FROM send_ledger WHERE {today} AND kind = 'checkin' AND "
+                            "counted = 1 AND at <= ?", (*params, known)).fetchone()[0] + len(on_day)
+        n_day = conn.execute(f"SELECT count(*) FROM send_ledger WHERE {today} AND counted = 1 AND at <= ?",
+                             (*params, known)).fetchone()[0] + len(on_day)
         u = caps.global_used(conn, tick)               # the caps in force at that tick (boost until expiry)
         if n_ck >= sb.KIND_LIMITS["checkin"]["day"] or n_day >= u["day_cap"]:
             nxt = datetime.combine(to_local(tick).date() + timedelta(days=1), time(0, 0), tzinfo=current_zone())

@@ -51,7 +51,8 @@ HERMES_HOME=~/.hermes/profiles/ruby hermes cron pause <job id>
 HERMES_HOME=~/.hermes/profiles/ruby hermes cron resume <job id>
 ```
 
-A paused job never runs. Missed fires are not replayed after a resume (`catch_up` is off for every Ruby job).
+A paused job never runs. If you use the [check monitor](USER-GUIDE.md#get-an-alert-when-checks-stop), turn it off first:
+it reports a paused job as stopped checks. Missed fires are not replayed after a resume (`catch_up` is off for every Ruby job).
 
 ## 5. Undo Ruby Controls settings
 
@@ -70,7 +71,9 @@ replaces under `workspace/upgrade-backups/<timestamp>/` and snapshots the profil
 ```
 
 `upgrade` refuses when an installed file was edited by hand since install; `--force` backs such files up and replaces
-them.
+them. After copying the files it runs `verify`. If that ends with `VERIFY FAILED: profile job count ...`, the files
+are installed and the profile holds cron jobs added after Ruby was installed; see
+[If verify fails after an upgrade](USER-GUIDE.md#if-verify-fails-after-an-upgrade).
 
 ## 7. Uninstall
 

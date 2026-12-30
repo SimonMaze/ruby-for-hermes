@@ -30,6 +30,11 @@ under the workspace lock and grants only for that code: a declined, stale or cha
 creates ``router.json`` for the Hermes client when there is none, keeps an identical one, and replaces any other
 router only with ``switch_router=True``, after saving its exact bytes in ``router-switch.json`` so
 :func:`rollback_router` can restore them. :func:`revoke_model_permission` ends the grant.
+
+Dream permission. The overnight dream uses the chosen model only with its own grant (``model_binding.DreamConsentStore``),
+previewed and confirmed the same way (:func:`permit_dream_preview`, :func:`permit_dream`) for the route, label and
+model ``router.json`` already names; it never changes ``router.json``. It ends with :func:`revoke_dream_permission`,
+and whenever the model choice or the model permission ends.
 """
 from __future__ import annotations
 
@@ -48,6 +53,7 @@ from .missions import permissions
 
 SCHEMA = "ruby-providers/v1"
 FILE_NAME = "providers.json"
+TICKTICK_FILE = "ticktick.json"
 TMP_PREFIX = ".providers.json."
 ROLES = ("tasks", "model", "messages")
 CLOUD_DISCLOSURE = "ruby-cloud-disclosure/v2"   # privacy10: names provider and endpoint
@@ -125,16 +131,38 @@ def _check_workspace(data) -> None:
         raise SetupError("no_workspace" if str(exc) == "missing" else "unsafe_storage") from None
 
 
-def native_present(data) -> bool:
-    """``<data>/native-notices.json`` exists in any form (file, link, directory, any mode; never opened or followed).
+def _present(data, name) -> bool:
+    """``<data>/<name>`` exists in any form (file, link, directory, any mode; never opened or followed).
     An ``lstat`` that fails other than not-found is ``unsafe_storage``, so callers fail closed."""
     try:
-        (Path(data) / NATIVE_FILE).lstat()
+        (Path(data) / name).lstat()
     except FileNotFoundError:
         return False
     except OSError:
         raise SetupError("unsafe_storage") from None
     return True
+
+
+def native_file_present(data) -> bool:
+    """``<data>/native-notices.json`` exists in any form (file, link, directory, any mode; never opened or followed)."""
+    return _present(data, NATIVE_FILE)
+
+
+def native_present(data) -> bool:
+    """A native handoff route owns the ``messages`` role: native notices (:func:`native_file_present`) or a host relay
+    (``ruby.host_relay``, ``host-relay.json``) exists in any form."""
+    if native_file_present(data):
+        return True
+    from . import host_relay
+    try:
+        return host_relay.present(data)
+    except host_relay.RelayError:
+        raise SetupError("unsafe_storage") from None
+
+
+def ticktick_present(data) -> bool:
+    """Any entry fences competing task selections, including unreadable settings."""
+    return _present(data, TICKTICK_FILE)
 
 
 def _strict_json(raw: bytes):
@@ -231,22 +259,66 @@ def _write_bytes(data, name: str, body: bytes) -> None:
 
 
 class _Locked:
-    """Exclusive advisory lock on the workspace directory for one read-modify-write (POSIX; Windows relies on the
-    atomic replace alone)."""
+    """One cooperating settings writer per workspace, through final verification.
+
+    Windows uses exclusive creation of a global kernel object, not mutex ownership:
+    even re-entry from the same thread refuses. The last handle disappearing (also
+    on crash) releases the name. No workspace file is created on preview/refusal.
+    """
+
+    def _windows_lock(self):
+        import ctypes
+        from ctypes import wintypes
+        st = self.data.stat()
+        if not st.st_ino:
+            raise SetupError("unsafe_storage")
+        name = f"Global\\RubySettingsV1-{st.st_dev:x}-{st.st_ino:x}"
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        create = kernel.CreateMutexW
+        create.argtypes = [wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR]
+        create.restype = wintypes.HANDLE
+        close = kernel.CloseHandle
+        close.argtypes = [wintypes.HANDLE]
+        close.restype = wintypes.BOOL
+        ctypes.set_last_error(0)
+        handle = create(None, False, name)
+        error = ctypes.get_last_error()
+        if not handle:
+            raise SetupError("unsafe_storage")
+        try:
+            if error == 183:  # ERROR_ALREADY_EXISTS: another process is still writing
+                raise SetupError("busy")
+            _check_workspace(self.data)
+            if not os.path.samestat(st, self.data.stat()):
+                raise SetupError("unsafe_storage")
+            self._release = lambda: close(handle)
+        except BaseException:
+            close(handle)
+            raise
 
     def __init__(self, data):
-        self.data, self.fd = Path(data), None
+        self.data, self.fd, self._release = Path(data), None, None
 
     def __enter__(self):
         _check_workspace(self.data)
         if os.name == "posix":
             import fcntl
             self.fd = os.open(self.data, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0))
-            fcntl.flock(self.fd, fcntl.LOCK_EX)
-            _check_workspace(self.data)
+            try:
+                fcntl.flock(self.fd, fcntl.LOCK_EX)
+                _check_workspace(self.data)
+            except BaseException:
+                os.close(self.fd)
+                raise
+        elif os.name == "nt":
+            self._windows_lock()
+        else:
+            raise SetupError("unsafe_storage")
         return self
 
     def __exit__(self, *exc):
+        if self._release is not None:
+            self._release()
         if self.fd is not None:
             os.close(self.fd)
 
@@ -356,6 +428,8 @@ def select(data, inventory, role: str, key: str, *, now: datetime, confirm_cloud
     elif confirm_cloud is not None:
         raise SetupError("confirmation_not_applicable")
     with _Locked(data):
+        if role == "tasks" and ticktick_present(data):
+            raise SetupError("tasks_conflict")
         if role == "messages" and native_present(data):   # native notices (even held) and a private channel never coexist
             raise SetupError("native_notices_present")
         choices = load(data)
@@ -389,16 +463,30 @@ def disconnect(data, role: str) -> dict:
         if choices is None or (role in ("messages", "all") and "messages" in choices):
             _write_bytes(data, "messages-disconnected", b"held\n")
         # Removing a Hermes task choice must not wake dormant Apple/Todoist reads.
-        if choices is None or (role in ("tasks", "all") and "tasks" in choices):
+        ticktick = role in ("tasks", "all") and ticktick_present(data)
+        if choices is None or ticktick or (role in ("tasks", "all") and "tasks" in choices):
             for source in ("reminders", "todoist"):
                 _write_bytes(data, source + "-disconnected", b"held\n")
+        if ticktick:
+            try:
+                permissions.check_file(Path(data) / TICKTICK_FILE)
+                (Path(data) / TICKTICK_FILE).unlink()
+                win_io.sync_dir(Path(data), nofollow=True)
+            except (permissions.UnsafeStorage, OSError):
+                raise SetupError("unsafe_storage") from None
         if choices is None:                             # role == "all" over malformed settings
             _write(data, {})
+            _end_dream_permission(data)
             return {"result": "disconnected", "removed": [], "reset_invalid": True}
         removed = sorted(choices) if role == "all" else [role] if role in choices else []
+        if removed:
+            _write(data, {r: c for r, c in choices.items() if r not in removed})
+        if ticktick and "tasks" not in removed:
+            removed.append("tasks")
+        if role in ("model", "all"):
+            _end_dream_permission(data)
         if not removed:
             return {"result": "unchanged", "removed": []}
-        _write(data, {r: c for r, c in choices.items() if r not in removed})
     return {"result": "disconnected", "removed": removed, "reset_invalid": False}
 
 
@@ -621,15 +709,78 @@ def permit(data, inventory, profile, key, *, account, model, scopes, limits, con
     return {"result": "granted", "route": key, "router": action}
 
 
-def revoke_model_permission(data) -> str:
-    """End Ruby's model permission (``withdrawn``; ``none`` when there was none). Needs no host. ``router.json`` is left
-    as it is: without the permission the Hermes client refuses every request and nothing falls back."""
-    if not os.path.lexists(Path(data) / mb.CONSENT_FILE):
+def _permit_dream_state(data, inventory, profile, key, account, model, limits) -> dict:
+    s = _permit_state(data, inventory, profile, key, account, model, hm.OVERNIGHT_SCOPES, limits)
+    if s["plan"]["action"] != "keep":
+        raise SetupError("permit_model_first")   # the dream only ever uses the route router.json already names
+    return s
+
+
+def permit_dream_preview(data, inventory, profile, key, *, account, model, limits) -> dict:
+    """What letting the overnight dream use the selected model ``key`` would allow; writes nothing."""
+    s = _permit_dream_state(data, inventory, profile, key, account, model, limits)
+    out = {"route": key, "location": s["adapter"].location, "disclosure": s["disclosure"],
+           "router": dict(s["plan"], text=_router_text(s["plan"])), "confirm_permission": s["confirm"]}
+    if "tasks" in load(data):
+        out["note"] = "A saved task choice holds the overnight dream, so this permission has no effect until you " \
+                      "disconnect it."
+    return out
+
+
+def permit_dream(data, inventory, profile, key, *, account, model, limits, confirm, now: datetime) -> dict:
+    """Grant the previewed dream permission, re-derived under the workspace lock as in :func:`permit`. The check-in
+    permission and ``router.json`` are left alone."""
+    if confirm is None:
+        raise SetupError("confirm_permission")
+    if now.tzinfo is None:
+        raise ValueError("naive datetime")
+    with _Locked(data):
+        s = _permit_dream_state(data, inventory, profile, key, account, model, limits)
+        if confirm != s["confirm"]:
+            raise SetupError("permission_mismatch")
+        try:
+            mb.DreamConsentStore(data).grant(
+                route=s["adapter"], account=account, model=model, profile=profile, scopes=s["scopes"], limits=limits,
+                confirmed_sha256=s["disclosure_sha256"], inventory=inventory, now=now)
+        except hm.Refused as exc:
+            raise SetupError(str(exc)) from None
+        except ValueError:
+            raise SetupError("unavailable") from None
+    return {"result": "granted", "route": key, "router": "keep"}
+
+
+def _revoke(consents, data) -> str:
+    if not os.path.lexists(Path(data) / consents.FILE):
         return "none"
     try:
-        return "withdrawn" if mb.ConsentStore(data).revoke() else "none"
+        return "withdrawn" if consents(data).revoke() else "none"
     except hm.Refused as exc:
         raise SetupError(str(exc)) from None
+
+
+def revoke_dream_permission(data) -> str:
+    """End the overnight dream's permission only (``withdrawn`` or ``none``). Needs no host."""
+    return _revoke(mb.DreamConsentStore, data)
+
+
+def _end_dream_permission(data) -> None:
+    """For :func:`disconnect`: its callers withdraw the check-in permission only after it succeeds, so a damaged dream
+    permission file withdraws that one here before the error is reported."""
+    try:
+        revoke_dream_permission(data)
+    except SetupError:
+        _revoke(mb.ConsentStore, data)
+        raise
+
+
+def revoke_model_permission(data) -> str:
+    """End Ruby's model permission (``withdrawn``; ``none`` when there was none), and the dream's with it. Needs no
+    host. ``router.json`` is left as it is: without the permission the Hermes client refuses every request and nothing
+    falls back."""
+    try:
+        return _revoke(mb.ConsentStore, data)
+    finally:
+        revoke_dream_permission(data)
 
 
 def rollback_router(data) -> dict:
@@ -660,7 +811,14 @@ def rollback_router(data) -> dict:
     return {"result": "rolled_back", "router": router, "removed": removed, "model_permission": perm}
 
 
-def permission_state(data, inventory, profile) -> str | None:
+def dream_permission_state(data, inventory, profile) -> str | None:
+    """:func:`permission_state` for the overnight dream's own permission; also ``None`` when it was never given."""
+    if not os.path.lexists(Path(data) / mb.DREAM_CONSENT_FILE):
+        return None
+    return permission_state(data, inventory, profile, consents=mb.DreamConsentStore)
+
+
+def permission_state(data, inventory, profile, *, consents=mb.ConsentStore) -> str | None:
     """The selected model's permission, as Controls reports it: ``None`` (no selected model or no host), ``granted``,
     ``missing``, ``stale``, ``other_route``, ``unverified`` or ``unreadable``. Creates no file."""
     if inventory is None:
@@ -668,13 +826,13 @@ def permission_state(data, inventory, profile) -> str | None:
     rec = load(data).get("model")
     if rec is None or _row_state("model", rec, inventory)[0] != "selected":
         return None
-    path = Path(data) / mb.CONSENT_FILE
+    path = Path(data) / consents.FILE
     if not os.path.lexists(path):
         return "missing"
     if not profile or not os.path.lexists(str(path) + ".lock"):
         return "unverified"
     try:
-        consent = mb.ConsentStore(data).load(profile)
+        consent = consents(data).load(profile)
     except hm.Refused as exc:
         return {"no_choice": "missing", "consent_stale": "stale",
                 "consent_outdated": "stale"}.get(str(exc), "unreadable")

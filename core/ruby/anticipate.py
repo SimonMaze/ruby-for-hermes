@@ -49,7 +49,7 @@ from collections import Counter
 from datetime import date, datetime, time as dtime, timedelta
 from pathlib import Path
 
-from . import controls, gate, handling, learned, paths, prepstore, store, validate
+from . import controls, gate, handling, learned, open_items, paths, prepstore, store, validate
 from . import hours as _h
 from . import router as router_mod
 from .collectors import notes as cnotes
@@ -57,7 +57,7 @@ from .schedule import current_zone, to_local, to_utc
 
 SCHEMA_ID = "ruby-prep/v1"
 NEED_SCHEMA_ID = "ruby-prep-need/v1"
-PROMPT_VERSION = "p1-2"          # R4: the system text states the evidence rule (p1-1 = r1-r3)
+PROMPT_VERSION = "p1-3"          # issue #27: what the text fields and ratings mean (p1-2 = the evidence rule, R4)
 PREP_DIR, PREP_FILE = "controls", "prep.json"
 PREP_MAX_BYTES = 16384
 MODES = ("off", "log")          # P1: log only. "suggest" and above belong to later phases and are refused here.
@@ -110,6 +110,18 @@ SYSTEM = (   # PLAN §3 "Contract", verbatim: general, no artifact-specific inst
     "\"related\" list that show the need; at least one of them must be a different kind of record than the commitment "
     "(a task needs a record that is not a task, a reply one that is not a mail). \"exists\" uses only refs from that "
     "\"related\" list too. A commitment whose \"related\" list is empty cannot be supported: leave it out. "
+    # p1-3 (issue #27): what the text fields and the two numbers mean. Without this the model copied the menu line
+    # into "need" (always rejected: ``no_shared_word``) and rated everything 1 and 1. The checks are unchanged.
+    "Something concrete is missing when a related record says to bring, prepare, confirm, decide or finish something "
+    "for the commitment and no listed record shows that it is done; an open task that belongs to the commitment "
+    "counts. A receipt, a newsletter, a thank-you or a plain reminder is not a gap. "
+    "\"need\" is one short sentence in your own words that says what to get ready for this commitment and names the "
+    "specific thing from the cited related records, reusing their words; never copy the capability's description. "
+    "\"missing\" says in a few words what does not exist yet. "
+    "\"likelihood\" is how likely this person is to need it: 1 very unlikely, 2 unlikely, 3 as likely as not, "
+    "4 likely, 5 almost certain. \"value\" is how much having it ready would help: 1 hardly, 2 a little, "
+    "3 clearly, 4 a lot, 5 going without it would cause a real problem. Judge each need on its own. "
+    "\"habit_refs\" stays empty when no habits are listed. "
     "Reply with JSON only."
 )
 EVIDENCE_MIN, EVIDENCE_MAX = 2, 6   # PLAN §3: the commitment plus 1-5 records (the schema's maxItems is EVIDENCE_MAX)
@@ -220,8 +232,13 @@ def dream_window(data: Path) -> tuple[dtime, dtime]:
     return _hm(win["start"]), _hm(win["end"])
 
 
+def _wall(day: date, t: dtime) -> datetime:
+    """The same instants as ``dream.window_bounds`` (skipped and repeated clock times included)."""
+    return _h.instant(current_zone().key, day, t.hour * 60 + t.minute)
+
+
 def window_end(night: str, end: dtime) -> datetime:
-    return datetime.combine(date.fromisoformat(night) + timedelta(days=1), end, tzinfo=current_zone())
+    return _wall(date.fromisoformat(night) + timedelta(days=1), end)
 
 
 def in_window(now: datetime, night: str | None, start: dtime, end: dtime) -> bool:
@@ -229,7 +246,7 @@ def in_window(now: datetime, night: str | None, start: dtime, end: dtime) -> boo
     if not night:
         return False
     try:
-        lo = datetime.combine(date.fromisoformat(night), start, tzinfo=current_zone())
+        lo = _wall(date.fromisoformat(night), start)
     except ValueError:
         return False
     return to_utc(lo) <= to_utc(now) < to_utc(window_end(night, end))
@@ -366,7 +383,8 @@ def default_calendar_fn(data: Path):
     from .collectors import calendar as ccal
     from .collectors.almanac import make_runner
     alm = ccfg.get("almanac") or {}
-    runner = make_runner(alm.get("app"), alm.get("bridge_dir"))
+    from .collectors import apple_events
+    runner = apple_events.choose(ccfg, make_runner(alm.get("app"), alm.get("bridge_dir")))
 
     def fn(now, days):
         res = ccal.collect({**ccfg["calendar"], "horizon_h": 24 * (days + 1)}, now, almanac=runner)
@@ -452,7 +470,8 @@ def gather(conn, data: Path, now: datetime, cfg: dict, calendar_fn) -> dict:
                       "start": None, "day": None, "minutes": None, "priority": False, "deadline": False, "rec": r})
     for row in conn.execute("SELECT id, item_ref, lane, kind, text, due, local_only FROM candidates WHERE status = "
                             "'open' AND source = 'session_scan' AND kind IN ('commitment','deadline') AND "
-                            "(expires_at IS NULL OR expires_at > ?) ORDER BY id", (store.iso(now),)):
+                            "(expires_at IS NULL OR expires_at > ?) AND " + open_items.open_sql() + " ORDER BY id",
+                            (store.iso(now), store.iso(now))):
         other["seen"] += 1
         d = _day(row["due"])
         if d is None or d < today or d > last_day:
@@ -489,7 +508,7 @@ def _pool(conn, snap: list[dict], now: datetime) -> list[dict]:
             out.append({"key": r["ref"], "kind": "task", "lane": lane, "text": r.get("title") or "",
                         "day": _day(r.get("due")), "view": {"kind": "task", "lane": lane, "title": _free(v.get("title")),
                                                             "due": v.get("due"), "priority": v.get("priority")}})
-        elif src == "mail":
+        elif src == "mail" and not r.get("mail_check"):   # issue #28: an unverified find is never prep context
             out.append({"key": r["ref"], "kind": "mail", "lane": lane, "text": r.get("subject") or "", "day": None,
                         "view": {"kind": "mail", "lane": lane, "subject": _free(v.get("subject")),
                                  "sender_role": v.get("sender_role"), "received": v.get("received")}})
@@ -499,7 +518,8 @@ def _pool(conn, snap: list[dict], now: datetime) -> list[dict]:
                                               "title_matches_commitment": True}})
     for row in conn.execute("SELECT item_ref, lane, kind, text, due, local_only FROM candidates WHERE status = 'open' "
                             "AND source = 'session_scan' AND kind IN ('want','commitment','deadline') AND "
-                            "(expires_at IS NULL OR expires_at > ?) ORDER BY id", (store.iso(now),)):
+                            "(expires_at IS NULL OR expires_at > ?) AND " + open_items.open_sql() + " ORDER BY id",
+                            (store.iso(now), store.iso(now))):
         if row["local_only"]:
             continue
         lane = _restricted_lane(row["lane"])

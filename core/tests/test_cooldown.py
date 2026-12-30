@@ -84,7 +84,8 @@ def test_material_change_on_cited_record_re_allows(setup):
     t = FakeTelegram()
     run(T0, {"todoist": [TASK]}, OFFER, t)
     moved = task(1, "2026-12-01", title="Renew library card")       # decision field (due) changed
-    rec = run(T0 + DAY, {"todoist": [moved]}, OFFER, t)
+    updated = decision("offer", "todoist:1", "Your library card renewal is due next Tuesday.")
+    rec = run(T0 + DAY, {"todoist": [moved]}, updated, t)
     assert rec["reason"] == "sent" and len(t.calls) == 2
 
 
@@ -92,9 +93,22 @@ def test_deadline_bucket_escalation_re_allows(setup):
     setup()
     t = FakeTelegram()
     soon = task(1, "2026-11-24", title="Renew library card")        # due tomorrow: no deadline bucket yet
-    run(T0, {"todoist": [soon]}, OFFER, t)
-    rec = run(T0 + DAY, {"todoist": [soon]}, OFFER, t)               # same record, now in "due today"
+    tomorrow = decision("offer", "todoist:1", "Your library card renewal is due tomorrow.")
+    today = decision("offer", "todoist:1", "Your library card renewal is due today.")
+    run(T0, {"todoist": [soon]}, tomorrow, t)
+    rec = run(T0 + DAY, {"todoist": [soon]}, today, t)               # same record, now in "due today"
     assert rec["reason"] == "sent" and len(t.calls) == 2
+
+
+def test_moved_deadline_does_not_authorize_the_old_weekday(setup):
+    setup()
+    t = FakeTelegram()
+    assert run(T0, {"todoist": [TASK]}, OFFER, t)["reason"] == "sent"
+    moved = task(1, "2026-12-01", title="Renew library card")
+    rec = run(T0 + DAY, {"todoist": [moved]}, OFFER, t)
+    # F12: the refused claim was the whole text: a judged silence (was: failed); nothing more is sent
+    assert (rec["reason"], rec["outcome"]) == ("guard_unsupported", "dropped")
+    assert len(t.calls) == 1
 
 
 def test_other_topic_is_not_affected(setup):
@@ -142,7 +156,9 @@ def test_thumbs_down_mutes_topic_for_mute_days(setup):
     assert (rec["reason"], rec["outcome"]) == ("all_held_back:muted", "silent") and len(t.calls) == 1
     moved = task(1, "2026-12-07", title="Renew library card")       # a material change does not lift a mute
     assert run(T0 + 5 * DAY, {"todoist": [moved]}, OFFER, t)["reason"] == "all_held_back:muted"
-    rec = run(T0 + 15 * DAY, {"todoist": [moved]}, OFFER, t)          # mute_days (14) after the 👎
+    # Dec 8: the moved Dec 7 deadline is no longer next Monday.
+    past = decision("offer", "todoist:1", "Your library card renewal is due 2026-12-07.")
+    rec = run(T0 + 15 * DAY, {"todoist": [moved]}, past, t)          # mute_days (14) after the 👎
     assert rec["reason"] == "sent" and len(t.calls) == 2
 
 
@@ -172,7 +188,8 @@ def test_thumbs_up_acknowledges_topic_for_ack_days(setup):
     react(data, last_message_id(t), "👍", T0 + timedelta(hours=1))
     assert run(T0 + DAY, {"todoist": [TASK]}, OFFER, t)["reason"] == "all_held_back:acknowledged"
     assert run(T0 + 3 * DAY + timedelta(hours=1), {"todoist": [TASK]}, OFFER, t)["reason"] == "all_held_back:acknowledged"
-    assert run(T0 + 7 * DAY + timedelta(hours=2), {"todoist": [TASK]}, OFFER, t)["reason"] == "sent"
+    today = decision("offer", "todoist:1", "Your library card renewal is due today.")
+    assert run(T0 + 7 * DAY + timedelta(hours=2), {"todoist": [TASK]}, today, t)["reason"] == "sent"
 
 
 # ---------- candidates: dream connect / morning queue ----------

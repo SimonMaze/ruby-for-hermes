@@ -107,7 +107,8 @@ def _config(port: int, *, enabled=True, trust=True, provider="custom", isolation
 def _env(tmp_path: Path, profile: Path, **extra) -> dict:
     # privacy10 (review9 F5): no HERMES_DISABLE_LAZY_INSTALLS here; hermes_host.main() must pin it itself.
     env = {"PATH": "/opt/homebrew/bin:/usr/bin:/bin", "HOME": str(tmp_path / "h"), "TMPDIR": str(tmp_path),
-           "HERMES_HOME": str(profile), "PYTHONDONTWRITEBYTECODE": "1"}
+           "HERMES_HOME": str(profile), "PYTHONDONTWRITEBYTECODE": "1",
+           "RUBY_NO_NETWORK": "0"}   # Ruby's own route calls the endpoint this test opened
     env.update(extra)
     return {k: v for k, v in env.items() if v is not None}
 
@@ -218,8 +219,10 @@ class World:
     def __init__(self, tmp_path: Path, endpoint: Endpoint):
         self.tmp, self.endpoint = tmp_path, endpoint
         day = datetime.now(ET).date() + timedelta(days=1)     # daytime slots after the choices were saved
-        self.slots = (datetime(day.year, day.month, day.day, 9, 0, tzinfo=ET) + timedelta(days=d, hours=h)
-                      for d in range(2) for h in range(10))
+        # Weekend slots are 90 minutes: 09:00 and 10:00 share a key. Use the common
+        # weekday/weekend lattice, 09:00 through 18:00 ET, across two local days.
+        self.slots = (datetime(day.year, day.month, day.day, 9, 0, tzinfo=ET) + timedelta(days=d, minutes=m)
+                      for d in range(2) for m in range(0, 541, 90))
         self.root = tmp_path / "h" / ".hermes"
         self.profile = self.root / "profiles" / "ruby"
         (self.profile / "workspace").mkdir(parents=True)
@@ -386,9 +389,11 @@ def test_scheduled_tick_reaches_the_host_issued_plugin_llm_and_every_gate_stops_
     assert back["calls"] == 1, back
 
     # 8. privacy10 F1: WORK-lane content (a Hermes Kanban card) never leaves on this potentially remote route.
+    # Issue #3: the card is left out and the rest of the check-in (the bill) is still judged.
     w.seed()
     work = w.fire()
-    assert work["calls"] == 0 and work["reason"] == "router:error:refused:privacy_excluded", work
+    assert work["calls"] == 1 and "privacy_excluded" not in json.dumps(work), work
+    assert ep.requests[-1]["bill"] is True
     assert not any(r["card"] for r in ep.requests)
 
     # The tick rows stay content-free.

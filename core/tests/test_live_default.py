@@ -111,23 +111,33 @@ def tasks(n):
     return [task(i, "2026-11-24", title=f"Return item number {i}") for i in range(1, n + 1)]
 
 
-def offer_for(i):
-    return decision("offer", f"todoist:{i}", f"Item number {i} is due tomorrow.")
+def offer_for(i, *, when="tomorrow"):
+    return decision("offer", f"todoist:{i}", f"Item number {i} is due {when}.")
+
+
+def test_day_two_rejects_yesterdays_relative_deadline_before_delivery(live):
+    # The same Nov 24 task backed "tomorrow" on install day, not on Nov 24.
+    t = FakeTelegram()
+    rec = run(et(2026, 11, 24, 9, 0), {"todoist": tasks(4)}, ready_script(offer_for(4)), t)
+    # F12: the refused claim was the whole text: a judged silence (was: failed); nothing is sent
+    assert (rec["reason"], rec["outcome"]) == ("guard_unsupported", "dropped")
+    assert not t.calls
 
 
 def test_first_day_guard_allows_two_live_texts_and_onboarding_counts(live):
     t = FakeTelegram()
     assert caps.FIRST_DAY_CAP == 2
     r1 = run(T0, {"todoist": tasks(1)}, ready_script(offer_for(1)), t)
-    r2 = run(T0 + timedelta(minutes=30), {"todoist": tasks(2)}, ready_script(offer_for(2)), t)
-    r3 = run(T0 + timedelta(minutes=60), {"todoist": tasks(3)}, ready_script(offer_for(3)), t)
+    # F9: judge messages are at least an hour apart (was +30 / +60 minutes)
+    r2 = run(T0 + timedelta(minutes=60), {"todoist": tasks(2)}, ready_script(offer_for(2)), t)
+    r3 = run(T0 + timedelta(minutes=120), {"todoist": tasks(3)}, ready_script(offer_for(3)), t)
     assert [r["reason"] for r in (r1, r2, r3)] == ["sent", "sent", "first_day_cap"]
     assert len(t.calls) == 2                                  # onboarding never adds a message
     first, second = t.texts()
     assert first == "[H1] Item number 1 is due tomorrow.\n\n" + sender.ONBOARDING
     assert second == "[H2] Item number 2 is due tomorrow."
     # the day after install: the normal week-1 ramp (weekday 4) applies again
-    r4 = run(et(2026, 11, 24, 9, 0), {"todoist": tasks(4)}, ready_script(offer_for(4)), t)
+    r4 = run(et(2026, 11, 24, 9, 0), {"todoist": tasks(4)}, ready_script(offer_for(4, when="today")), t)
     assert r4["reason"] == "sent" and len(t.calls) == 3
 
 
@@ -140,6 +150,9 @@ def test_week1_cap_and_overnight_zero_still_hold_after_first_day(live):
                            now=day2 - timedelta(minutes=30), band="weekday")
     conn.close()
     rec = run(day2, {"todoist": tasks(1)}, ready_script(offer_for(1)), Boom())
+    # F12: the refused claim was the whole text: a judged silence (was: failed); Boom proves nothing is sent
+    assert (rec["reason"], rec["outcome"]) == ("guard_unsupported", "dropped")
+    rec = run(day2 + timedelta(minutes=30), {"todoist": tasks(1)}, ready_script(offer_for(1, when="today")), Boom())
     assert (rec["reason"], rec["outcome"]) == ("cap_reached", "dropped")
 
 
@@ -239,7 +252,7 @@ def test_lane_violation_at_the_send_gate_holds_and_drops_to_shadow(pilot):
     assert out == "refused:validator" and t.calls == []
     assert_stopped(pilot, "lane_violation")
     assert set(safety.STOP_CONDITIONS) == {"lane_violation", "wrong_recipient", "duplicate_send", "hold_violation",
-                                           "hands_violation"}  # S10 adds hands_violation
+                                           "hands_violation", "relay_late"}  # S10 hands_violation; host relay
 
 
 def test_overlength_is_not_a_stop_condition(pilot):

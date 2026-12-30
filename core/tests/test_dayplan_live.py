@@ -129,14 +129,14 @@ def valid(doc, now):
 
 # ---- config / modes ---------------------------------------------------------------------------------------------
 
-def test_live_refuses_without_calendar_id(data_dir):
+def test_live_works_without_calendar_id_and_bad_ids_are_refused(data_dir):
+    # #37: a calendar is optional for the plan and its check-ins; an invalid calendar id is still refused
     from ruby import dayplan
     from ruby.dayplan import driver
     setup(data_dir, dayplan_mode=None)
-    with pytest.raises(driver.ConfigError, match="calendar"):
-        driver.parse_config({"mode": "live"})
-    with pytest.raises(driver.ConfigError, match="calendar"):
-        dayplan.set_mode(data_dir, "live", by="test", now=t(12))
+    assert driver.parse_config({"mode": "live"})["calendar_id"] is None
+    dayplan.set_mode(data_dir, "live", by="test", now=t(12))
+    assert json.loads((data_dir / "config.json").read_text())["dayplan"]["mode"] == "live"
     for bad in ("primary", "someone@example.com", "C_ABC@group.calendar.google.com", "x" * 129 +
                 "@group.calendar.google.com", "c_ab@group.calendar.google.com.evil.example", "c_ab\u0430@group.calendar"
                 ".google.com"):
@@ -149,12 +149,14 @@ def test_live_refuses_without_calendar_id(data_dir):
     assert driver.parse_config({"mode": "live", "calendar_id": CAL})["calendar_id"] == CAL
 
 
-def test_hand_edited_live_without_calendar_holds_the_tick(data_dir):
+def test_hand_edited_live_without_calendar_runs_the_tick(data_dir):
+    # #37: live without a calendar is a valid setting now (the plan works without one); the tick is not held
     setup(data_dir)
     raw = json.loads((data_dir / "config.json").read_text())
     raw["dayplan"]["mode"] = "live"
     (data_dir / "config.json").write_text(json.dumps(raw))
-    assert run(t(8, 0), world(), Routed())["reason"] == "config_invalid"
+    assert run(t(8, 0), world(), Routed(plans=[plan_doc()]))["reason"] != "config_invalid"
+    assert q(data_dir, "SELECT mode, outcome FROM day_plans") == [{"mode": "live", "outcome": "planned"}]
 
 
 @pytest.mark.parametrize("mode", ["ask", "act"])
@@ -687,8 +689,11 @@ def _ctl(data_dir, *args, env=None):
 def test_rubyctl_set_calendar_set_mode_live_and_status(data_dir, queues):
     calq, _ = queues
     setup(data_dir, dayplan_mode=None)
-    bad = _ctl(data_dir, "set-mode", "live", "--by", "test")
-    assert bad.returncode == 2 and "calendar" in (bad.stdout + bad.stderr)
+    # #37: live without a calendar is allowed (plan and check-ins only); status says no calendar is set up
+    first = _ctl(data_dir, "set-mode", "live", "--by", "test")
+    assert first.returncode == 0, first.stdout + first.stderr
+    nocal = _ctl(data_dir, "status", env={"RUBY_CALENDAR_QUEUE": str(calq)})
+    assert nocal.returncode == 0 and "dayplan mode live" in nocal.stdout and "dayplan calendar not set" in nocal.stdout
     assert _ctl(data_dir, "set-calendar", "primary", "--by", "test").returncode == 2
     ok = _ctl(data_dir, "set-calendar", CAL, "--by", "test")
     assert ok.returncode == 0
@@ -770,6 +775,74 @@ def test_store_v20_live_columns_forward_only(tmp_path):
                      "VALUES ('p3', '2026-11-23', 'weekday', 'act', 'planned', 'x')")
     conn.close()
     assert os.path.exists(tmp_path / "ruby.db")
+
+
+# ---- cadence-suppressed block pings: never mark the block as asked (audit H2) ------------------------------------
+
+def _two_blocks_ending_inside_spacing(data_dir, **cfg):
+    """todoist:1 08:30-09:00, todoist:3 09:10-09:15: the second end check lands inside the 20-min spacing."""
+    w = world(meeting=False)
+    doc = {"items": [item("todoist:1", 30), item("todoist:3", 5, earliest="09:10")]}
+    return planned(data_dir, w=w, doc=doc, **cfg)
+
+
+def test_cadence_suppressed_end_check_stays_pending_and_is_asked_later(data_dir, queues):
+    calq, handq = queues
+    w, r, tg = _two_blocks_ending_inside_spacing(data_dir, start_nudges=False)
+    accept(data_dir)
+    run(t(9, 0), w, r, tg)     # todoist:1 end check: sent
+    run(t(9, 15), w, r, tg)    # todoist:3 end check: suppressed by spacing
+    sup = [e for e in events(data_dir, "ping", ping_kind="end_check") if e["ref"] == "todoist:3"]
+    assert [(e["outcome"], e["reason"]) for e in sup] == [("suppressed", "spacing")]
+    b3 = [b for b in blocks(data_dir) if b["ref"] == "todoist:3"][0]
+    assert b3["checked_at"] is None, "a suppressed question must not mark the block as asked"
+    run(t(9, 40), w, r, tg)    # the no-reply window would have expired on the fake 09:15 ask
+    mv = [d for d in incoming(calq) if d["action_type"] == "calendar.block.move"
+          and d["params"]["blocks"][0]["block_id"] == b3["block_id"]]
+    assert mv == [], "a question that was never sent must never slip as no_reply"
+    assert [b for b in blocks(data_dir) if b["ref"] == "todoist:3"][0]["state"] == "planned"
+    checks = [e for e in events(data_dir, "ping", ping_kind="end_check") if e["ref"] == "todoist:3"]
+    assert [e["outcome"] for e in checks] == ["suppressed", "sent"], "the question must be asked on a later tick"
+
+
+def test_cadence_suppressed_start_nudge_is_retried(data_dir, queues):
+    w = world(meeting=False)
+    doc = {"items": [item("todoist:1", 30), item("todoist:3", 30, earliest="09:10")]}   # nudge window 09:10-09:40
+    w, r, tg = planned(data_dir, w=w, doc=doc)
+    accept(data_dir)
+    run(t(9, 0), w, r, tg)     # todoist:1 end check: sent
+    run(t(9, 10), w, r, tg)    # todoist:3 start nudge: suppressed by spacing
+    nudges = [e for e in events(data_dir, "ping", ping_kind="start_nudge") if e["ref"] == "todoist:3"]
+    assert [e["outcome"] for e in nudges] == ["suppressed"]
+    assert [b for b in blocks(data_dir) if b["ref"] == "todoist:3"][0]["nudged_at"] is None, \
+        "a suppressed nudge must not mark the block as nudged"
+    run(t(9, 30), w, r, tg)    # spacing from the 09:00 ping has passed
+    nudges = [e for e in events(data_dir, "ping", ping_kind="start_nudge") if e["ref"] == "todoist:3"]
+    assert [e["outcome"] for e in nudges] == ["suppressed", "sent"], "the nudge must be retried on a later tick"
+
+
+def test_leave_alone_promise_records_the_nudge_attempt_as_suppressed(data_dir, queues):
+    # journal honesty: when Ruby promised to leave the task alone today (followups.leave_alone), the start-nudge
+    # attempt is recorded suppressed with the promise's reason — and honored once, not retried every tick
+    w = world(meeting=False)
+    doc = {"items": [item("todoist:1", 30), item("todoist:3", 30, earliest="09:10")]}   # nudge window 09:10-09:40
+    w, r, tg = planned(data_dir, w=w, doc=doc)
+    accept(data_dir)
+    from ruby import store
+    conn = _conn(data_dir)
+    conn.execute("INSERT INTO followups (kind, ref, state, due_at, expires_at, agreed_at, reminded_at, updated_at) "
+                 "VALUES ('commitment', 'todoist:3', 'reminded', ?, ?, ?, ?, ?)",
+                 (store.iso(t(9, 0)), store.iso(t(23, 0)), store.iso(t(9, 0)), store.iso(t(9, 5)), store.iso(t(9, 5))))
+    conn.commit()
+    conn.close()
+    run(t(9, 10), w, r, tg)
+    nudges = [e for e in events(data_dir, "ping", ping_kind="start_nudge") if e["ref"] == "todoist:3"]
+    assert [(e["outcome"], e["reason"]) for e in nudges] == [("suppressed", "followup_left")]
+    assert [b for b in blocks(data_dir) if b["ref"] == "todoist:3"][0]["nudged_at"] is not None, \
+        "the promise is honored once — the attempt is marked, not retried"
+    run(t(9, 30), w, r, tg)
+    assert [e for e in events(data_dir, "ping", ping_kind="start_nudge") if e["ref"] == "todoist:3"] == nudges, \
+        "a promised-leave-alone block must not accumulate nudge attempts"
 
 
 # ---- executor v0.1.1: real Google calendar ids ------------------------------------------------------------------------------

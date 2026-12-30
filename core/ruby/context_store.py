@@ -73,8 +73,9 @@ LEGACY_SCHEMA = "ruby-context-store/v1"   # unkeyed tombstones; read and migrate
 KEY_BYTES = 32
 KEY_FIELD = "_tombstone_key"              # in-memory only (hex); save() never writes it to state.json
 _KEY_CHECK_LABEL = b"ruby-context-store/v2 key-check"
-MAX_ITEMS = 500
-MAX_TOMBSTONES = 4 * MAX_ITEMS        # per source; durable until revoke
+MAX_ITEMS = 500                       # default item limit for new imports (``judge.json`` ``context_max_items``)
+ITEMS_CEILING = 2000                  # the most the setting may be; loading accepts a store up to this, whatever it is
+MAX_TOMBSTONES = 2000                 # per source; durable until revoke
 MAX_SOURCES = 32
 MAX_STATE_BYTES = 16 * 1024 * 1024
 ITEM_FIELDS = frozenset({"kind", "text", "observed_at", "expires_at", "imported_at", "digest"})
@@ -623,7 +624,7 @@ def _validate_state(raw: bytes) -> dict:
             or not all(isinstance(s, str) and ci.SOURCE_NAME.fullmatch(s) for s in doc["sources"]):
         raise bad
     items, tombs, fb = doc["items"], doc["tombstones"], doc["feedback"]
-    if not isinstance(items, dict) or not isinstance(tombs, dict) or not isinstance(fb, dict) or len(items) > MAX_ITEMS:
+    if not isinstance(items, dict) or not isinstance(tombs, dict) or not isinstance(fb, dict) or len(items) > ITEMS_CEILING:
         raise bad
     for k, item in items.items():
         src, _, ident = k.partition("/")
@@ -701,8 +702,93 @@ def revoke(state: dict, source: str) -> int:
     return len(gone)
 
 
-def import_payload(state: dict, raw: bytes, *, source: str, now: datetime) -> tuple[str, str]:
-    """Validate and store one payload. Returns ``(result, key)``; refusals raise :class:`ContextError`."""
+def valid_item_limit(value) -> bool:
+    return type(value) is int and MAX_ITEMS <= value <= ITEMS_CEILING
+
+
+def item_limit(workspace: Path) -> int:
+    """``context_max_items`` from ``judge.json`` in the workspace: 500 (:data:`MAX_ITEMS`) when the file or the key is
+    absent, and ``invalid_settings`` for an unreadable file or a value outside 500-2000. Nothing else in the file is
+    read here (``ruby.judge`` checks the whole file); this module stays free of the router and the network.
+
+    Bytes that are not UTF-8 are replaced, not refused: check-ins read the file in the computer's own encoding, so a
+    file they accept (an accented name saved as "ANSI" on Windows) must not stop ``status`` and the imports."""
+    try:
+        doc = json.loads((Path(workspace) / "judge.json").read_text(encoding="utf-8", errors="replace"))
+    except FileNotFoundError:
+        return MAX_ITEMS
+    except (OSError, ValueError, RecursionError):      # RecursionError: JSON nested too deeply to parse
+        _fail("invalid_settings")
+    if not isinstance(doc, dict):
+        _fail("invalid_settings")
+    value = doc.get("context_max_items", MAX_ITEMS)
+    if not valid_item_limit(value):
+        _fail("invalid_settings")
+    return value
+
+
+_KIND_PRIORITY = {"conversation": 1, "development": 1, "preference": 2, "commitment": 3}
+
+
+def _evict_for_room(state: dict, incoming_kind: str) -> str | None:
+    """Issue #46 ("room for what matters"): evict one item when full, without writing a deletion tombstone.
+
+    Tier 1: items marked ``done`` or ``not_useful`` in feedback (``done`` first, then oldest ``observed_at``).
+    Tier 2: if still full and ``incoming_kind`` has strictly higher priority than an unprotected (``useful == 0``)
+            item, evict the oldest lowest-priority unprotected item from whichever source currently holds the most
+            slots (preventing one noisy source from starving another source's ``commitment``).
+    Returns the evicted key, or ``None`` if no item is eligible for eviction.
+    """
+    items = state["items"]
+    fb = state["feedback"]
+
+    # Tier 1: resolved ('done') or dismissed ('not_useful') items yield immediately
+    done_cands = []
+    for k, item in items.items():
+        f = fb.get(k) or {}
+        if f.get("done", 0) > 0:
+            done_cands.append((0, _when(item["observed_at"]), k))
+        elif f.get("not_useful", 0) > 0:
+            done_cands.append((1, _when(item["observed_at"]), k))
+    if done_cands:
+        done_cands.sort()
+        victim = done_cands[0][2]
+        del items[victim]
+        fb.pop(victim, None)
+        return victim
+
+    # Tier 2: higher-priority incoming item may evict an unprotected lower-priority item from the busiest source
+    in_prio = _KIND_PRIORITY.get(incoming_kind, 1)
+    source_counts: dict[str, int] = {}
+    for k in items:
+        src = k.split("/", 1)[0]
+        source_counts[src] = source_counts.get(src, 0) + 1
+
+    low_cands = []
+    for k, item in items.items():
+        f = fb.get(k) or {}
+        if f.get("useful", 0) > 0:
+            continue  # protect items the user explicitly marked useful
+        prio = _KIND_PRIORITY.get(item.get("kind", "conversation"), 1)
+        if prio < in_prio:
+            src = k.split("/", 1)[0]
+            # Prefer lowest priority, then busiest source (-count), then oldest observed_at
+            low_cands.append((prio, -source_counts.get(src, 0), _when(item["observed_at"]), k))
+    if low_cands:
+        low_cands.sort()
+        victim = low_cands[0][3]
+        del items[victim]
+        fb.pop(victim, None)
+        return victim
+    return None
+
+
+def import_payload(state: dict, raw: bytes, *, source: str, now: datetime,
+                   max_items: int = MAX_ITEMS) -> tuple[str, str]:
+    """Validate and store one payload. Returns ``(result, key)``; refusals raise :class:`ContextError`.
+
+    ``max_items`` only decides when a *new* item is refused ``store_full``. A store that already holds more is still
+    read in full; it just takes no new item until there is room."""
     check_source(source)
     t = _utc(now)
     if not state["enabled"]:
@@ -734,8 +820,9 @@ def import_payload(state: dict, raw: bytes, *, source: str, now: datetime) -> tu
         return "unchanged", k
     if old is not None and _when(doc["observed_at"]) < _when(old["observed_at"]):
         _fail("stale")
-    if old is None and len(state["items"]) >= MAX_ITEMS:
-        _fail("store_full")
+    if old is None and len(state["items"]) >= max_items:
+        if _evict_for_room(state, doc["kind"]) is None:
+            _fail("store_full")
     state["items"][k] = {"kind": doc["kind"], "text": doc["text"], "observed_at": doc["observed_at"],
                          "expires_at": doc["expires_at"], "imported_at": t.isoformat(), "digest": digest}
     return ("replaced" if old is not None else "stored"), k

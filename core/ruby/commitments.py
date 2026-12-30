@@ -7,7 +7,10 @@ Generic: no item, source or behaviour is special-cased.
   offer reached the user a ``commitments`` row is written in state ``asked``.
 - **Answer capture** (:func:`record_reply`, called from ``questions.record_reply`` after its identity checks — the same
   home-chat / non-bot / the-user / reply-to-the-exact-message rule): the reply is classified locally and
-  deterministically (:func:`classify`): "done"-like → ``done``; "later" / "not yet" → now + :data:`LATER_DELAY`; a
+  deterministically (:func:`classify`): a WHOLE reply that is a clear completion ("done", "done, thanks") → ``done``;
+  any other mention of completion — qualified ("done with part but not the rest"), negated, a question ("done?"),
+  quoted or conflicting ("done? not yet", "finished half, rest tomorrow") — is ``unparsed``: it neither closes nor
+  reschedules; "later" / "not yet" → now + :data:`LATER_DELAY`; a
   time (:func:`parse_time`: "7pm", "by 7:30", "in 2 hours", "tonight", "tomorrow morning", a weekday …) → ``open``
   with ``due_at``; anything else ("after dinner") → ``unparsed`` (kept, shown to the judge in the thread block; no
   model call, no guess). "too much" / "undo" fall through to ``feedback`` untouched. A WORK-lane reply is never stored
@@ -22,7 +25,8 @@ Generic: no item, source or behaviour is special-cased.
   successfully (completed or removed) the commitment closes without a message — ``kept`` when that happened by
   ``due_at``, else ``done`` — and its candidate closes. An ``asked`` / ``unparsed`` row with no usable answer
   expires after :data:`ANSWER_WINDOW` (72 h). ``thread_items`` records when a cited item left / came back
-  (a reopen lifts an acknowledgement, ``cooldown``).
+  (a reopen lifts an acknowledgement, ``cooldown``). An item of the conversation scan is in no source: the scan that marks
+  it done or given up closes its commitments (:func:`close_for`).
 """
 from __future__ import annotations
 
@@ -31,7 +35,7 @@ import re
 import unicodedata
 from datetime import date, datetime, time, timedelta
 
-from . import store
+from . import secrets, store
 from .schedule import current_zone, to_local, to_utc
 
 ASK_LINE = "When do you think you'll get to it?"
@@ -46,7 +50,11 @@ OPEN_STATES = ("asked", "open", "unparsed")
 SOURCE = "commitment"
 
 _DONE = ("done", "did it", "already done", "all done", "finished", "completed", "done already", "its done",
-         "it's done", "yes done", "took care of it", "already did it", "already did", "handled", "sorted")
+         "it's done", "yes done", "took care of it", "already did it", "already did", "handled", "sorted", "i did it",
+         "i already did it")
+# A completion mention must match a whole completion or a whole future promise.
+_COMPLETION = re.compile(r"\b(done|did it|already did|i did|finish\w*|complet\w*|handled|sorted|took care)\b")
+_ASKS = ("?", "\uff1f", "\u00bf")
 _LATER = ("later", "not yet", "later today", "maybe later", "soon", "in a bit", "in a while", "not now")
 _PASS = ("too much", "too many", "too often", "too much ruby", "undo", "undo it", "undo that")
 _WORDNUM = {"one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7, "eight": 8, "nine": 9,
@@ -143,13 +151,52 @@ def parse_time(text, now: datetime) -> datetime | None:
     return out
 
 
+def _clear_done(raw, t: str) -> bool:
+    """The whole reply is a completed phrase, optionally followed by a thank-you, and asks nothing."""
+    if any(q in str(raw or "") for q in _ASKS):
+        return False
+    t = re.sub(r" (?:thanks|thank you|thx|ty)$", "", t)
+    t = re.sub(r" (?:yesterday|this morning|last night|earlier today)$", "", t)
+    return t in _DONE
+
+
+_DAY = r"(?:(?:by )?(?:tomorrow|tmrw|tmr)|(?:on |by )?(?:" + "|".join(_WEEKDAYS) + r"))"
+_WHEN = r"(?:" + "|".join((*_PARTS, "noon", "midday", "midnight")) + r")"
+_AT = r"(?:(?:0?[1-9]|1[0-2])(?::[0-5]\d)? ?(?:am|pm)|(?:[01]?\d|2[0-3]):[0-5]\d)"
+_PROMISE_TIME = re.compile(rf"(?:{_DAY}|(?:{_DAY} )?(?:by |at |around |before )?(?:{_WHEN}|{_AT}))")
+
+
+def _promise_due(text, now):
+    """Validate the whole remainder before using the ordinary time parser.
+
+    Scanning the reply for any time would also schedule partial or hedged work.
+    """
+    match = re.fullmatch(r"(?:i'll|i will|will) (?:get it done|finish it|complete it|have it completed|have it done) "
+                         r"(.+?)(?: (?:thanks|thank you|thx|ty))?", text)
+    if not match:
+        return None
+    when = match[1]
+    if len(when) > 48 or not (_REL.fullmatch(when) or _PROMISE_TIME.fullmatch(when)):
+        return None
+    try:
+        return parse_time(when, now)
+    except (OverflowError, ValueError):
+        return None
+
+
 def classify(text, now: datetime) -> tuple[str, datetime | None]:
-    """-> ("done" | "later" | "time" | "unparsed" | "pass", due). ``pass``: leave the reply to ``feedback``."""
+    """-> ("done" | "later" | "time" | "unparsed" | "pass", due). ``pass``: leave the reply to ``feedback``.
+    ``done`` only for a whole clear completion; an explicit timed future promise is a time."""
     t = _norm(text)
     if not t or t in _PASS:
         return "pass", None
-    if t in _DONE or t.startswith(("done ", "already done", "already did", "i did it", "did it ")):
+    if _clear_done(text, t):
         return "done", None
+    if _COMPLETION.search(t):
+        # Only a whole, unqualified future promise can schedule. A mere
+        # completion word with a time (“done by 7”) is still ambiguous.
+        due = None if any(mark in str(text) for mark in _ASKS) else _promise_due(t, now)
+        return ("time", due) if due is not None else ("unparsed", None)
     if t in _LATER:
         return "later", None
     due = parse_time(t, now)
@@ -190,6 +237,13 @@ def _new_candidate(conn, row, due: datetime, reply: str | None, now: datetime) -
          int(row["lane"] == "work"))).lastrowid
 
 
+def _stored_reply(text) -> str | None:
+    """The reply as stored: recognised secrets replaced by the marker on the whole text, then cut to
+    :data:`REPLY_MAX`; nothing when a secret is still recognised after the scrub."""
+    clean = secrets.scrub(" ".join(str(text).split()))
+    return None if secrets.contains(clean) else clean[:REPLY_MAX]
+
+
 def record_reply(conn, *, chat_id, reply_to_message_id, text, now: datetime) -> dict | None:
     """The user's reply to an offer that asked when, or to a check-in. Identity is checked by the caller
     (``questions.record_reply``). -> {commitment_id, state} or None (not a commitment message / pass through)."""
@@ -208,7 +262,9 @@ def record_reply(conn, *, chat_id, reply_to_message_id, text, now: datetime) -> 
     out = {"commitment_id": row["id"], "state": row["state"]}
     if row["state"] in ("kept", "done"):
         return out
-    reply = None if row["lane"] == "work" else " ".join(str(text).split())[:REPLY_MAX]
+    # review 10: the whole reply is scrubbed BEFORE the cut, so a cut never keeps an unrecognisable piece of a secret;
+    # the meaning was read above (``classify``) on the original text
+    reply = None if row["lane"] == "work" else _stored_reply(text)
     at = store.iso(now)
     if kind == "done":
         conn.execute("UPDATE commitments SET state = 'done', reply = coalesce(?, reply), replied_at = ?, closed_at = ?, "
@@ -263,6 +319,18 @@ def on_reached(conn, *, offer_id, keys, now: datetime, shadow: bool) -> int:
                           "WHERE id = ? AND state = 'open'", (offer_id, at, r["id"])).rowcount
         _close_candidate(conn, r["candidate_id"], now, "done")
     return n
+
+
+def close_for(conn, item_ref: str, now: datetime) -> int:
+    """The item is settled: no check-in about it is owed any more, live or practice, asked or agreed. Runs inside the
+    caller's transaction; touches this item's rows only."""
+    at = store.iso(now)
+    rows = conn.execute(f"SELECT id, candidate_id FROM commitments WHERE item_ref = ? AND state IN "
+                        f"({','.join('?' * len(LIVE_STATES))})", (item_ref, *LIVE_STATES)).fetchall()
+    for r in rows:
+        conn.execute("UPDATE commitments SET state = 'done', closed_at = ?, updated_at = ? WHERE id = ?", (at, at, r["id"]))
+        _close_candidate(conn, r["candidate_id"], now)
+    return len(rows)
 
 
 def _prefix(ref: str) -> str:

@@ -9,10 +9,11 @@ from pathlib import Path
 
 import pytest
 
+from child_env import WINDOWS, script_exe, venv_exe
 from conftest import REPO, et
 
 AGENT = Path(os.environ.get("HERMES_AGENT_DIR", Path.home() / ".hermes" / "hermes-agent"))
-PY = AGENT / "venv" / "bin" / "python"
+PY = venv_exe(AGENT, "python")
 
 pytestmark = pytest.mark.skipif(not (AGENT / "cron" / "jobs.py").exists(), reason="Hermes agent not present")
 
@@ -46,7 +47,14 @@ cfg.write_text(yaml.safe_dump(doc))
 
 def fake_hermes(home: Path) -> tuple[Path, Path]:
     exe = home / "fake-hermes"
-    exe.write_text(FAKE_HERMES.format(python=str(PY) if PY.exists() else sys.executable))
+    import shlex
+    python = str(PY) if PY.exists() else sys.executable
+    if WINDOWS:
+        return script_exe(exe, FAKE_HERMES.format(python=python)), home / "fake-hermes.log"
+    # A shebang cannot quote a Python path containing spaces. Keep the same CLI fixture.
+    script = home / "fake-hermes.py"
+    script.write_text(FAKE_HERMES.format(python=python))
+    exe.write_text(f'#!/bin/sh\nexec {shlex.quote(python)} {shlex.quote(str(script))} "$@"\n')
     exe.chmod(0o755)
     return exe, home / "fake-hermes.log"
 

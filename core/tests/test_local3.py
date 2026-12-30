@@ -179,7 +179,8 @@ def test_complete_sends_one_bounded_plain_chat_to_loopback_only():
                                                            ("POST", PORT, "/v1/chat/completions")]
     body = json.loads(t.calls[1][3])
     assert body == {"model": MODEL, "messages": MSGS, "stream": False, "max_tokens": 1024, "temperature": 0.2,
-                    "top_p": 0.9}
+                    "top_p": 0.9, "response_format": {"type": "json_schema", "json_schema": {
+                        "name": "ruby_x", "strict": True, "schema": SCHEMA}}}
     for m, p, path, b, ct, tt in t.calls:
         assert ct == 5.0 and tt <= 300.0
     assert res.sampler == {"client": "openai-local", "temperature": 0.2, "top_p": 0.9, "max_tokens": 1024}
@@ -208,7 +209,8 @@ def test_reasoning_and_think_block_are_dropped():
     ((200, reply_raw(tool_calls=[{"id": "1", "type": "function", "function": {"name": "x", "arguments": "{}"}}])),
      "local_chat: tool or non-text output"),
     ((200, reply_raw('<tool_call>{"name":"x"}</tool_call>')), "local_chat: tool markup in text"),
-    ((200, reply_raw().replace(b'"stop"', b'"length"')), "local_chat: incomplete or tool finish"),
+    ((200, reply_raw('{"items": ["alp').replace(b'"stop"', b'"length"')), "truncated"),   # #33: as llama.cpp says
+    ((200, reply_raw().replace(b'"stop"', b'"tool_calls"')), "local_chat: incomplete or tool finish"),
     ((200, b'{"choices": [], "choices": []}'), "local_chat: duplicate key"),
     ((200, b"not json"), "local_chat: response not json"),
     ((200, b"data: {}\n\n"), "local_chat: response not json"),
@@ -222,6 +224,14 @@ def test_malformed_replies_are_invalid_output_never_data(resp, error):
     res = r.complete(MSGS, SCHEMA, deadline_s=30, transport_retries=1)
     assert (res.outcome, res.error, res.data) == ("invalid_output", error, None)
     assert sum(1 for c in t.calls if c[0] == "POST") == 1   # answered: never re-sent, nowhere else
+
+
+def test_a_whole_answer_that_ends_at_the_length_limit_is_read_as_on_llama_cpp():
+    """#33 round 2 (L1): the reply is parsed before it is called cut off; only a partial answer is ``truncated``."""
+    r, _, _ = client({"GET /v1/models": [(200, models_raw(MODEL))],
+                      "POST /v1/chat/completions": [(200, reply_raw().replace(b'"stop"', b'"length"'))]})
+    res = r.complete(MSGS, SCHEMA, deadline_s=30)
+    assert (res.outcome, res.error, res.data) == ("ok", None, GOOD)
 
 
 @pytest.mark.parametrize("code", [301, 302, 307, 308])
@@ -313,7 +323,7 @@ def test_wait_ready_fails_closed_without_waiting_but_wait_available_succeeds():
     res = r.wait_ready(600, offline_grace_s=0)
     assert (res.outcome, res.error, res.wait_reason) == ("busy_timeout", "idle_unprovable", "idle_unprovable")
     assert clock.sleeps == [] and len(t.calls) == 1
-    assert r.wait_ready(0).outcome == "busy_timeout"   # scan_recovery's zero-deadline gate
+    assert r.wait_ready(0).outcome == "busy_timeout"   # also with a zero deadline
     assert r.wait_available(600).outcome == "ok"
     assert r.status() == {"state": "available"}
 

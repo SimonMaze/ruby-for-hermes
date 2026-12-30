@@ -5,7 +5,7 @@ Three supported extension points, nothing else (no tools, no commands, no platfo
 - ``gateway_platform_event`` (observer; the gateway has already authorized the actor): a Telegram ``reaction``
   on one of Ruby's messages becomes a feedback label (spec §7a). The callback always returns ``None``: a reaction
   never starts a model turn and never produces a reply.
-- ``pre_gateway_dispatch`` (S6, observer only — always returns ``None``, never skips or rewrites): a Telegram reply
+- ``pre_gateway_dispatch`` (S6): explicit ratings of a confirmed output skip the model turn. Otherwise, a Telegram reply
   to the message that carried one of Ruby's open questions is stored as the user's answer (spec §11) before any model
   turn, so recording it needs no turn and no cloud. This hook runs before gateway auth, so the code accepts only a
   reply in Ruby's own home chat (``TELEGRAM_HOME_CHANNEL`` in the profile ``.env``, else the ``config.yaml`` telegram
@@ -13,7 +13,8 @@ Three supported extension points, nothing else (no tools, no commands, no platfo
   must also be on ``TELEGRAM_ALLOWED_USERS`` (``ruby.questions.record_reply``). The message then continues to Ruby's
   chat. v0.11: under the same rules, a reply of exactly "too much" to one of Ruby's live texts labels that offer
   ``not_useful`` (``ruby.feedback.record_text_feedback``), the fatigue signal the onboarding line describes. S10: a reply
-  "undo" (or a ↩️ reaction) on a message that carries an executed action queues a hands undo, and a 👍 on an ask-level
+  "undo" (or a ↩️ reaction) on a message that carries an executed action queues a hands undo (a reply "undo" to the
+  confirmation of a ``go`` too; before Hands has answered it gets one fixed notice instead), and a 👍 on an ask-level
   action offer queues the request (``ruby.acting``; still no model turn, no reply). Reaction
   feedback in a group needs the bot to be a group administrator (Telegram only delivers
   ``message_reaction`` updates to admin bots in groups); ``rubyctl verify`` / ``status`` warn when it is not.
@@ -294,7 +295,7 @@ def _reply_home(source) -> Path | None:
 
 def pre_gateway_dispatch(event=None, **_kwargs):
     """Record replies to Ruby's questions (observer). S17: a phone control command or a bound ``go`` reply from the
-    authorized user is handled here by code and then skipped (no model turn); everything else returns None."""
+    authorized user, or an exact output rating, is handled by code and skipped (no model turn)."""
     try:
         source = getattr(event, "source", None)
         if source is None or getattr(event, "internal", False):
@@ -341,6 +342,21 @@ def pre_gateway_dispatch(event=None, **_kwargs):
                 else None
         reply_to = getattr(event, "reply_to_message_id", None)
         if reply_to is None:
+            # Verified owner standalone preview -> confirm chat commands on home chat
+            if phone.authorized(ident, chat_id=getattr(source, "chat_id", None), user_id=uid,
+                                from_bot=bool(getattr(source, "is_bot", False))):
+                cc_mod = _pkg_module(home, "chat_controls")
+                conn = store.open_existing(home / "workspace")
+                if cc_mod is not None and conn is not None:
+                    try:
+                        cc_out = cc_mod.handle_message(home / "workspace", text, verified_owner=True,
+                                                       channel="telegram", sender_id=str(uid) if uid is not None else "",
+                                                       now=now)
+                        if isinstance(cc_out, dict) and cc_out.get("reply"):
+                            phone.confirm(conn, home, cc_out["reply"], now, TRANSPORT)
+                            return {"action": "skip", "reason": "ruby_chat_control"}
+                    finally:
+                        conn.close()
             return None
         conn = store.open_existing(home / "workspace")
         if conn is None:
@@ -354,13 +370,21 @@ def pre_gateway_dispatch(event=None, **_kwargs):
                       reply_to_message_id=reply_to, text=text, now=now,
                       sender_id=str(uid) if uid is not None else None, allowed_users=ident["allowed_users"])
             out = None
-            if questions.record_reply(conn, **kw) is None:
+            rating = feedback.reply_rating(text)
+            if rating is not None or (questions.record_reply(conn, **kw) is None and not
+                                      questions.is_question_reply(conn, chat_id=kw["chat_id"],
+                                                                  reply_to_message_id=reply_to)):
                 # v0.11 "too much"; S10 "undo"; S16c Day Driver words; S17 "go" / "do it" (grants)
                 out = feedback.record_text_feedback(conn, message_id=str(mid) if mid is not None else None,
                                                     transport="telegram", **kw)
+            if rating is not None and isinstance(out, dict) and out.get("label"):
+                return {"action": "skip", "reason": "ruby_feedback"}
             if isinstance(out, dict) and out.get("confirm"):
-                phone.confirm(conn, home, out["confirm"], now, TRANSPORT)
+                phone.confirm(conn, home, out["confirm"], now, TRANSPORT, undo_of=out.get("undo_of"))
                 return {"action": "skip", "reason": "ruby_consent"}
+            if isinstance(out, dict) and out.get("reply"):
+                phone.confirm(conn, home, out["reply"], now, TRANSPORT)
+                return {"action": "skip", "reason": "ruby_chat_control"}
         finally:
             conn.close()
     except Exception as exc:  # noqa: BLE001 — an observer must never break inbound dispatch
@@ -423,18 +447,43 @@ def _imsg_dispatch(home: Path, event, source):
         if reply_to is not None and feedback.foreign_delivery(conn, cfg.chat_guid, str(reply_to), "imessage"):
             return _UNBOUND                                # W7: another transport's message is never iMessage's
         if reply_to is not None:
+            # Keep the pointer on this event, never in a shared last-message slot.
+            # A chat response has no persisted offer ancestry: do not guess a parent.
+            reference = feedback.reply_reference(conn, cfg.chat_guid, str(reply_to))
+            event.reply_to_text = reference or (
+                "Original topic unverified. Ask which message the user means if unclear; "
+                "do not infer it from recent offers.")
+            event.reply_to_is_own_message = True
+            if reference == "":
+                return None  # ambiguous delivery: discussion only
             kw = dict(home_chat_id=cfg.chat_guid, chat_id=str(chat), chat_type="dm", from_bot=False,
                       reply_to_message_id=str(reply_to), text=text, now=now, sender_id=str(uid),
                       allowed_users={cfg.allowed_sender})
-            if questions.record_reply(conn, **kw) is not None:
+            rating = feedback.reply_rating(text)
+            if rating is None and (questions.record_reply(conn, **kw) is not None or
+                                   questions.is_question_reply(conn, chat_id=chat, reply_to_message_id=reply_to)):
                 return None
             out = feedback.record_text_feedback(conn, message_id=str(mid) if mid is not None else None,
                                                 transport="imessage", **kw)
+            if rating is not None and isinstance(out, dict) and out.get("label"):
+                return {"action": "skip", "reason": "ruby_feedback"}
             if isinstance(out, dict) and out.get("confirm"):
-                phone.confirm(conn, home, out["confirm"], now, TRANSPORT)
+                phone.confirm(conn, home, out["confirm"], now, TRANSPORT, undo_of=out.get("undo_of"))
                 return {"action": "skip", "reason": "ruby_consent"}
+            if isinstance(out, dict) and out.get("reply"):
+                phone.confirm(conn, home, out["reply"], now, TRANSPORT)
+                return {"action": "skip", "reason": "ruby_chat_control"}
             if isinstance(out, dict):
                 return None
+        # Verified owner standalone preview -> confirm chat commands on iMessage
+        cc_mod = _pkg_module(home, "chat_controls")
+        if cc_mod is not None:
+            cc_out = cc_mod.handle_message(home / "workspace", text, verified_owner=True,
+                                           channel="imessage", sender_id=str(uid) if uid is not None else "",
+                                           now=now)
+            if isinstance(cc_out, dict) and cc_out.get("reply"):
+                phone.confirm(conn, home, cc_out["reply"], now, TRANSPORT)
+                return {"action": "skip", "reason": "ruby_chat_control"}
         if _consent_word(text):          # generic consent with no open, bound Ruby request: never an approval
             if ledger.clarify_allowed(lconn, cfg.owner, now):
                 phone.confirm(conn, home, CLARIFY, now, TRANSPORT)

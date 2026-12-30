@@ -27,6 +27,15 @@ What it does and does not do:
   the op's shape (a routine's description is stored data, never instructions), refuses secrets and protected work
   text, bounds what the engine returns and never schedules anything itself. A missing or broken engine leaves every
   other command and the old read-only Ideas view unchanged.
+* The overnight ideas (addendum ``docs/design/controls-contract-v5-prep.md``) can be read and marked useful or not
+  useful (``ruby.prepreview``). The addendum ``docs/design/controls-contract-v5-prep-offers.md`` adds the user's on/off
+  choice for sending one a day (``ruby.prep_offers``), refused while the usefulness bar is not met.
+* Goal help (``ruby.goal_help``, all off until ``rubyctl goals help ... on``): ``goal_notes`` lists the open facts about
+  goals (``ruby.goal_fact.view``, with this entry's clock) and the offers of legwork (``ruby.goal_offers.view``); ``goal_notes_review`` keeps
+  "useful" or "not useful"; ``goal_offers_decline`` / ``goal_offers_preview`` / ``goal_offers_accept`` /
+  ``goal_offers_brief`` / ``goal_offers_result`` are his side of an offer. A yes writes the brief file and returns the
+  brief; nothing is started. These read Ruby's store through those two modules (``store.open_existing``: never created,
+  never migrated), not through this entry's snapshot.
 * Activity reads Hermes' own cron records for this profile, Ruby's tick log, outage record and source coverage
   (fixed codes and counts only, never raw errors or record content).
 * Every status / preview read of Ruby's store (Goals list / show / revision, the WORK tripwire, Steering use and mutes,
@@ -152,6 +161,15 @@ EMAIL_RULE = ("Never send an email autonomously. Every send requires explicit, p
 IDEAS_CONTRACT = "ruby-controls/v5-ideas"
 IDEAS_CONTRACT_SHA256 = "2b0a17b817629da4662677cd6aa142775a16d0ae522c30746dffde2686fa50ba"   # docs/design/controls-contract-v5-ideas.md
 IDEAS_ENGINE = "v1"
+PREP_OFFERS_CONTRACT = "ruby-controls/v5-prep-offers"
+PREP_OFFERS_CONTRACT_SHA256 = "00017e7f26bb80ee605672241565846ada9d7d82fa8400c8ad4efc807d30f2fb"   # docs/design/controls-contract-v5-prep-offers.md
+CONVERSATIONS_CONTRACT = "ruby-controls/v5-conversations"
+CONVERSATIONS_CONTRACT_SHA256 = "de5c2fb72c681cb29922ec4d9320916ee299ee6497a9a1dd7ae68ed9f1b5da07"
+# #37: choosing today's tasks from a list without due dates (docs/design/controls-contract-v5-dayplan-picks.md)
+PICKS_CONTRACT = "ruby-controls/v5-dayplan-picks"
+PICKS_CONTRACT_SHA256 = "ae3c5794072104b8f48cfd6205d13b0e548e3502a869896a87326899c6889b9a"
+PREP_CONTRACT = "ruby-controls/v5-prep"
+PREP_CONTRACT_SHA256 = "3f1ad31e981f79e66b514e7ed8468c8a07e2c12a995db9f81ac70e711731030e"   # docs/design/controls-contract-v5-prep.md
 IDEAS_OPS = {   # action -> the exact fields (all required, nothing else accepted)
     "create": ("recipe", "title", "description", "time", "days"),
     "edit": ("id", "recipe", "title", "description", "time", "days"),
@@ -527,6 +545,11 @@ def describe() -> dict:
            "codes": ["goals_off", "goals_config", "no_store", "store_version", "invalid:op", "invalid:field",
                      "invalid:goal", "stale_revision", "digest_mismatch", "steering_secret", "work_content",
                      "invalid:steering", "not_found", "wrong_profile", "unsafe_path"]}
+    out["conversations_contract"] = {"schema": CONVERSATIONS_CONTRACT, "sha256": CONVERSATIONS_CONTRACT_SHA256}
+    out["prep_contract"] = {"schema": PREP_CONTRACT, "sha256": PREP_CONTRACT_SHA256}
+    out["prep_offers_contract"] = {"schema": PREP_OFFERS_CONTRACT, "sha256": PREP_OFFERS_CONTRACT_SHA256}
+    out["dayplan_picks_contract"] = {"schema": PICKS_CONTRACT, "sha256": PICKS_CONTRACT_SHA256}
+    out["calendar_contract"] = {"schema": "ruby-controls/v5-calendar", "sha256": "2900886790ee85bab0d80cd6409a45f146d9e39c26165adc182310fc793097b0"}
     if eng is not None:   # only a Ruby whose package carries the engine names the addendum
         out["ideas_contract"] = {"schema": IDEAS_CONTRACT, "sha256": IDEAS_CONTRACT_SHA256}
         out["ideas"] = {"engine": IDEAS_ENGINE, "actions": {a: list(f) for a, f in IDEAS_OPS.items()},
@@ -582,6 +605,12 @@ def goals_view(data: Path) -> dict:
         switch = exc.code
     doc = _goals_read(data, "list")
     out = {"switch": switch, "writable": switch == "on", "revision": goals_revision(data)}
+    try:   # goal help (``ruby.goal_help``): named only while the goal check at entry is on, so off reads as before
+        from ruby import goal_help
+        if goal_help.load(data)["check"]:
+            out["check"] = "on"
+    except ImportError:   # an older Ruby package
+        pass
     if not doc.get("ok"):
         return {**out, "ok": False, "code": doc.get("code")}
     rows = doc["goals"]
@@ -650,7 +679,7 @@ def _argv(n: dict) -> list[str]:
     argv = [VERB.get(n["op"], n["op"])]
     for k, v in n.items():
         if k != "op":
-            argv += [FLAG[k], v]
+            argv.append(f"{FLAG[k]}={v}")   # one word, so a text that starts with "-" is never read as an option
     return argv + ["--provenance", "told"]
 
 
@@ -985,6 +1014,8 @@ def _store_activity(data: Path, now: datetime) -> dict:
             out["model_health"] = outage.view(conn if _has(conn, "model_outage") else None, now)
         except Exception as exc:  # noqa: BLE001 — fixed code only
             out["model_health"] = {"state": "unknown", "code": f"internal:{type(exc).__name__}"}
+        if out["ticks"]["ok"] and not out["ticks"]["recent"]:   # a store from install: nothing has checked the model yet
+            out["model_health"] = {"state": "unknown", "code": "no_ticks"}
         return out
 
 
@@ -1020,7 +1051,8 @@ def activity_view(home: Path, data: Path, now: datetime) -> dict:
     act = _store_activity(data, now)
     red = [j["name"] for j in cron["jobs"] if j["red"]]
     failing = [j["name"] for j in cron["jobs"] if j["state"] == "failed"]
-    alerts = len(failing) + (1 if act["model_health"].get("state") not in ("ok", None) else 0) \
+    mh = act["model_health"]   # before Ruby's first check nothing is known about the model, and nothing is wrong
+    alerts = len(failing) + (1 if mh.get("state") not in ("ok", None) and mh.get("code") != "no_ticks" else 0) \
         + (1 if act["inbox"].get("state") in ("dark", "failed") else 0)
     return {"cron": cron, **act, "red_jobs": red, "failing_jobs": failing, "alerts": alerts}
 
@@ -1046,6 +1078,153 @@ def ideas_view(cron: dict, extra: dict | None = None) -> dict:
         if extra.get("engine") == IDEAS_ENGINE:
             out["mechanism"] = IDEAS_ENGINE_MECHANISM
     return out
+
+
+# ---------------------------------------------------------------- the overnight ideas
+
+def _prep_on(data: Path) -> dict | None:
+    """``None`` when the overnight pass is on, else the view that says it is not."""
+    from ruby import anticipate
+    try:
+        cfg = anticipate.load_prep(data)
+    except anticipate.ConfigError:
+        return {"on": False, "code": "prep_config"}
+    return None if cfg is not None and cfg["mode"] != "off" else {"on": False}
+
+
+@contextlib.contextmanager
+def _prep_store(data: Path, now: datetime):
+    off = _prep_on(data)
+    if off:
+        raise Refusal(off.get("code") or "prep_off")
+    with controls.zone_scope(data, now), _store(data) as conn:
+        if conn is not None and store.schema_version(conn) != store.SCHEMA_VERSION:
+            raise Refusal("store_version")
+        yield conn
+
+
+def prep_state(data: Path, now: datetime) -> dict:
+    """The review's own read: apart from ``status``, because it goes through two weeks of snapshots."""
+    from ruby import paths, prep_offers, prepreview
+    off = _prep_on(data)
+    if off:
+        return {"prep": off}
+    try:
+        practice = paths.load_config(data)["mode"] == "shadow"
+    except paths.ConfigError:
+        practice = False        # not known: nothing is claimed about it
+    with _prep_store(data, now) as conn:
+        prep, on, why = prepreview.view(conn, now, prepreview.withholder(conn, data, now)), prep_offers.chosen(conn), None
+        if on and prep["met"]:
+            why = prep_offers.held(conn, now)
+    # practice mode sends nothing, so there is no channel for a WORK-derived idea to wait for
+    return {"prep": prep, "offers": {"on": on, "practice": practice, "held": None if practice and why == "work" else why}}
+
+
+def prep_review(data: Path, payload: dict, now: datetime) -> dict:
+    from ruby import prepreview
+    for f in ("id", "answer"):
+        if f not in payload:
+            raise Refusal("invalid:field", field=f)
+    extra = set(payload) - {"id", "answer"}
+    if extra:
+        raise Refusal("invalid:field", field=sorted(extra)[0])
+    if type(payload["id"]) is not int or not 0 < payload["id"] < 1 << 53:
+        raise Refusal("invalid:field", field="id")
+    if payload["answer"] not in prepreview.ANSWERS:
+        raise Refusal("invalid:field", field="answer")
+    with _prep_store(data, now) as conn:
+        if not prepreview.can_answer(conn, payload["id"], now, prepreview.withholder(conn, data, now)):
+            raise Refusal("not_found")
+    try:
+        conn = store.open_existing(data)
+        if conn is None:
+            raise Refusal("no_store")
+        try:
+            conn.execute("PRAGMA busy_timeout = 5000")
+            if not prepreview.save(conn, payload["id"], payload["answer"], now):
+                raise Refusal("not_found")
+            return {"kind": "prep", "saved": True, "id": payload["id"], "answer": payload["answer"],
+                    **prepreview.count(conn)}
+        finally:
+            conn.close()
+    except sqlite3.OperationalError:
+        raise Refusal("store_busy") from None
+
+
+def prep_offers_set(data: Path, payload: dict, now: datetime) -> dict:
+    """The user's on/off choice for sending one idea a day. "On" is refused while the bar is not met."""
+    from ruby import prep_offers, prepreview
+    if set(payload) != {"on"} or type(payload["on"]) is not bool:
+        raise Refusal("invalid:field", field="on")
+    with _prep_store(data, now):     # refuses while the pass is off or the store is at another version
+        pass
+    try:
+        conn = store.open_existing(data)
+        if conn is None:
+            raise Refusal("no_store")
+        try:
+            conn.execute("PRAGMA busy_timeout = 5000")
+            if not prep_offers.choose(conn, payload["on"], now):
+                raise Refusal("prep_bar")
+            return {"kind": "prep_offers", "saved": True, "on": payload["on"], **prepreview.count(conn)}
+        finally:
+            conn.close()
+    except sqlite3.OperationalError:
+        raise Refusal("store_busy") from None
+
+
+# ---------------------------------------------------------------- today's tasks (#37, v5-dayplan-picks)
+
+def _today(now: datetime) -> str:
+    from ruby.schedule import to_local
+    return to_local(now).date().isoformat()
+
+
+def dayplan_picks(data: Path, now: datetime) -> dict:
+    """The undated tasks Ruby saw at its last check (nothing is read from the list here) and today's picks.
+    WORK tasks are not listed."""
+    from ruby.dayplan import tasklist
+    day = _today(now)
+    conn = store.open_existing(data)
+    if conn is None:
+        return {"kind": "dayplan_picks", "date": day, "max": tasklist.MAX_PICKS, "tasks": []}
+    try:
+        conn.execute("PRAGMA busy_timeout = 5000")
+        rows = tasklist.choices(conn)
+    except sqlite3.OperationalError:
+        raise Refusal("store_busy") from None
+    finally:
+        conn.close()
+    tasks = [{"ref": r["ref"], "title": str(r["title"] or "")[:200], "lane": r["lane"], "picked": r["picked_on"] == day}
+             for r in rows if r["lane"] != "work"]
+    return {"kind": "dayplan_picks", "date": day, "max": tasklist.MAX_PICKS, "tasks": tasks}
+
+
+def dayplan_pick(data: Path, payload: dict, now: datetime) -> dict:
+    """Today's picks become exactly ``refs``. Only listed (non-WORK) tasks can be picked."""
+    from ruby.dayplan import tasklist
+    refs = payload.get("refs") if isinstance(payload, dict) else None
+    if set(payload or {}) != {"refs"} or not isinstance(refs, list) or len(refs) > tasklist.MAX_PICKS \
+            or not all(isinstance(r, str) and 0 < len(r) <= 200 for r in refs):
+        raise Refusal("invalid:field", field="refs")
+    day = _today(now)
+    try:
+        conn = store.open_existing(data)
+        if conn is None:
+            raise Refusal("no_store")
+        try:
+            conn.execute("PRAGMA busy_timeout = 5000")
+            listed = {r["ref"] for r in tasklist.choices(conn) if r["lane"] != "work"}
+            if any(r not in listed for r in refs):
+                raise Refusal("not_found")
+            got = tasklist.pick(conn, refs, local_date=day, now=now)
+            conn.commit()
+            return {"kind": "dayplan_picks", "saved": True, "date": day, "picked": len(got)}
+        finally:
+            conn.close()
+    except sqlite3.OperationalError:
+        raise Refusal("store_busy") from None
 
 
 # ---------------------------------------------------------------- ideas routines (engine bridge)
@@ -1224,6 +1403,225 @@ def ideas_save(home: Path, data: Path, payload: dict, now: datetime) -> dict:
     return {"kind": "ideas", "ideas_contract_sha256": IDEAS_CONTRACT_SHA256, "saved": True}
 
 
+# ---------------------------------------------------------------- goal help: notes about goals and offers of legwork
+# The Overnight ideas card's "About your goals" list: at most one plain fact per goal (``ruby.goal_fact``, switch
+# ``fact``) and offers of legwork (``ruby.goal_offers``, switch ``offers``); both switches live in
+# ``controls/goal_help.json`` and only ``rubyctl goals help`` sets them. Every command here reads or keeps what those
+# two modules already hold. None of them calls a model, builds a router, starts anything or sends anything: a yes writes
+# the brief file (``goal_offers.accept``) and he pastes the brief into his main assistant himself. While a switch is off
+# its commands say only ``goal_help_off``, before the payload is looked at.
+
+GOAL_OFF = "goal_help_off"
+GOAL_OFFER_ID = re.compile(r"^of[0-9a-f]{12}$")
+GOAL_NOTES_SHOWN = 20                   # facts, and offers, listed at once
+# A fact is the line ``ruby.goal_fact.write`` wrote: up to three steps, each a name, a result and its working with the
+# date counts spelled out. The longest that module can write with ordinary words is under 3,800 characters (three
+# 200-character sums of 16 date counts each, eight-word names); the recorded ones are 63 to 229. So no line it writes is
+# left out for its length; anything longer is not that module's line. A fact is shown whole or not at all, never cut.
+GOAL_FACT_MAX = 4000
+GOAL_NEEDS_MAX, GOAL_NEED_MAX, GOAL_ANSWER_MAX = 2, 60, 200      # as ``ruby.goal_offers`` keeps them
+GOAL_RESULT_ROWS, GOAL_RESULT_COLUMNS = 200, 8                   # the result table's caps, checked again here
+_GOAL_CTRL = re.compile("[\x00-\x1f\x7f-\x9f]")
+GOAL_OFFER_EFFECTS = [
+    "Ruby writes the brief for this offer to a file in her workspace (handoffs/<offer id>/brief.md) and shows it here.",
+    "Nothing is started and nothing is sent. You paste the brief into your main assistant yourself.",
+]
+
+
+def _goal_on(data: Path) -> dict:
+    """Ruby's goal-help switches; a Ruby package without them has all three off."""
+    try:
+        from ruby import goal_help
+    except ImportError:
+        return {"check": False, "fact": False, "offers": False}
+    return goal_help.load(data)
+
+
+def _goal_need(data: Path, key: str) -> None:
+    if _goal_on(data)[key] is not True:
+        raise Refusal(GOAL_OFF)
+
+
+def _goal_fields(payload: dict, fields) -> None:
+    for f in fields:
+        if f not in payload:
+            raise Refusal("invalid:field", field=f)
+    extra = set(payload) - set(fields)
+    if extra:
+        raise Refusal("invalid:field", field=sorted(extra)[0])
+
+
+def _goal_line(v, limit: int) -> str | None:
+    """One line of plain text within ``limit``, or ``None``. Never cut, never reworded."""
+    if not isinstance(v, str) or _GOAL_CTRL.search(v.replace("\n", " ").replace("\t", " ")):
+        return None
+    s = " ".join(v.split())
+    return s if 0 < len(s) <= limit else None
+
+
+def _goal_facts(data: Path, now: datetime) -> list:
+    from ruby import goal_fact
+    out = []
+    for f in goal_fact.view(data, now):
+        if not isinstance(f, dict) or type(f.get("id")) is not int or not 0 < f["id"] < 1 << 53:
+            continue
+        text = _goal_line(f.get("text"), GOAL_FACT_MAX)
+        if text is None or secrets.contains(text):
+            continue
+        try:
+            _work_check(data, now, text)
+        except Refusal:
+            continue
+        out.append({"id": f["id"], "text": text, "title": _goal_line(f.get("title"), goals.TITLE_MAX),
+                    "day": f["day"] if isinstance(f.get("day"), str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}", f["day"])
+                    else None})
+        if len(out) == GOAL_NOTES_SHOWN:
+            break
+    return out
+
+
+def _goal_offer_rows(data: Path, now: datetime) -> list:
+    from ruby import goal_offers
+    return [{"id": o["id"], "goal": o["goal"], "state": o["state"], "text": o["text"], "needs": o["needs"],
+             "returns": o["returns"], "columns": o["columns"], "expires_at": o["expires_at"],
+             "result_file": o.get("result_file") is True}
+            for o in goal_offers.view(data, now=now)["offers"][:GOAL_NOTES_SHOWN]]
+
+
+def goal_notes(data: Path, payload: dict, now: datetime) -> dict:
+    """Read-only: the open facts and the offers, each only while its switch is on. With both off: two empty lists."""
+    _goal_fields(payload, ())
+    on = _goal_on(data)
+    return {"kind": "goal_notes", "on": {"fact": on["fact"] is True, "offers": on["offers"] is True},
+            "facts": _goal_facts(data, now) if on["fact"] is True else [],
+            "offers": _goal_offer_rows(data, now) if on["offers"] is True else []}
+
+
+def goal_notes_review(data: Path, payload: dict, now: datetime) -> dict:
+    """Keep "useful" or "not useful" for one fact. Sends nothing and turns nothing on."""
+    _goal_need(data, "fact")
+    _goal_fields(payload, ("id", "useful"))
+    if type(payload["id"]) is not int or not 0 < payload["id"] < 1 << 53:
+        raise Refusal("invalid:field", field="id")
+    if type(payload["useful"]) is not bool:
+        raise Refusal("invalid:field", field="useful")
+    from ruby import goal_fact
+    try:
+        kept = goal_fact.review(data, payload["id"], payload["useful"], now)
+    except sqlite3.OperationalError:
+        raise Refusal("store_busy") from None
+    if kept is not True:
+        raise Refusal("not_found")
+    return {"kind": "goal_notes", "saved": True, "id": payload["id"], "useful": payload["useful"]}
+
+
+def _goal_offer_id(payload: dict, more=()) -> str:
+    _goal_fields(payload, ("id", *more))
+    if not isinstance(payload["id"], str) or not GOAL_OFFER_ID.match(payload["id"]):
+        raise Refusal("invalid:field", field="id")
+    return payload["id"]
+
+
+def _goal_offer_needs(payload: dict) -> dict:
+    """What he typed, one line per need, as ``goal_offers.accept`` will keep it (it checks every one again)."""
+    needs = payload["needs"]
+    if not isinstance(needs, dict) or len(needs) > GOAL_NEEDS_MAX:
+        raise Refusal("invalid:field", field="needs")
+    out = {}
+    for k, v in needs.items():
+        if not isinstance(k, str) or not 0 < len(k) <= GOAL_NEED_MAX or not isinstance(v, str) or _GOAL_CTRL.search(v) \
+                or len(v) > GOAL_ANSWER_MAX:
+            raise Refusal("invalid:field", field="needs")
+        out[k] = " ".join(v.split())
+    return out
+
+
+def _goal_offer(fn, *args, **kw) -> dict:
+    """One call into ``ruby.goal_offers``; its refusal becomes this entry's, as a fixed code."""
+    try:
+        res = fn(*args, **kw)
+    except sqlite3.OperationalError:
+        raise Refusal("store_busy") from None
+    if res.get("ok") is not True:
+        code = res.get("code")
+        raise Refusal(GOAL_OFF if code == "off" else code if isinstance(code, str) and CODE_RE.match(code) else "internal")
+    return res
+
+
+def goal_offers_decline(data: Path, payload: dict, now: datetime) -> dict:
+    """His "No thanks". Nothing is deleted."""
+    _goal_need(data, "offers")
+    oid = _goal_offer_id(payload)
+    from ruby import goal_offers
+    res = _goal_offer(goal_offers.decline, data, oid, now=now)
+    return {"kind": "goal_offer", "saved": True, "id": oid, "state": res["state"]}
+
+
+def goal_offers_preview(data: Path, payload: dict, now: datetime) -> dict:
+    """What a yes would do, and the digest the yes must carry. Writes nothing."""
+    _goal_need(data, "offers")
+    oid = _goal_offer_id(payload, ("needs",))
+    needs = _goal_offer_needs(payload)
+    from ruby import goal_offers
+    offer = next((o for o in goal_offers.view(data, now=now)["offers"] if o["id"] == oid), None)
+    if offer is None:
+        raise Refusal("not_found")
+    if offer["state"] not in ("offered", "accepted"):
+        raise Refusal("wrong_state")
+    if set(needs) != set(offer["needs"]):
+        raise Refusal("needs_mismatch")
+    if not all(needs.values()):
+        raise Refusal("needs_missing")
+    if any(secrets.contains(v) for v in needs.values()):
+        raise Refusal("needs_refused")
+    _work_check(data, now, "\n".join(needs.values()))
+    n = {"id": oid, "needs": needs}
+    return {"kind": "goal_offer", "normalized": n, "digest": _digest(n), "state": offer["state"],
+            "effects": list(GOAL_OFFER_EFFECTS)}
+
+
+def goal_offers_accept(data: Path, payload: dict, now: datetime) -> dict:
+    """His yes: exactly the previewed offer and answers. Ruby writes the brief file and returns the brief; she starts
+    nothing."""
+    _goal_need(data, "offers")
+    oid = _goal_offer_id(payload, ("needs", "digest"))
+    needs = _goal_offer_needs(payload)
+    if payload["digest"] != _digest({"id": oid, "needs": needs}):
+        raise Refusal("digest_mismatch")
+    from ruby import goal_offers
+    res = _goal_offer(goal_offers.accept, data, oid, needs, now=now)
+    return {"kind": "goal_offer", "saved": True, "id": oid, "state": res["state"], "brief": res["brief"]}
+
+
+def goal_offers_brief(data: Path, payload: dict, now: datetime) -> dict:
+    """The brief of an offer he said yes to (``goal_offers.brief`` refuses any other state)."""
+    _goal_need(data, "offers")
+    oid = _goal_offer_id(payload)
+    from ruby import goal_offers
+    res = _goal_offer(goal_offers.brief, data, oid, now=now)
+    return {"kind": "goal_offer", "id": oid, "brief": res["brief"]}
+
+
+def goal_offers_result(data: Path, payload: dict, now: datetime) -> dict:
+    """The result file as rows of text for a table (``goal_offers.read_result``: a small plain CSV or a refusal)."""
+    _goal_need(data, "offers")
+    oid = _goal_offer_id(payload)
+    from ruby import goal_offers
+    res = _goal_offer(goal_offers.read_result, data, oid, now=now)
+    columns, rows = res["columns"], res["rows"]
+    if len(columns) > GOAL_RESULT_COLUMNS or len(rows) > GOAL_RESULT_ROWS \
+            or any(len(r) != len(columns) for r in rows) or not all(isinstance(c, str) for r in (columns, *rows) for c in r):
+        raise Refusal("result_invalid")
+    return {"kind": "goal_offer", "id": oid, "state": res["state"], "goal": res["goal"], "text_only": True,
+            "count": len(rows), "columns": columns, "rows": rows}
+
+
+GOAL_COMMANDS = {"goal_notes": goal_notes, "goal_notes_review": goal_notes_review,
+                 "goal_offers_decline": goal_offers_decline, "goal_offers_preview": goal_offers_preview,
+                 "goal_offers_accept": goal_offers_accept, "goal_offers_brief": goal_offers_brief,
+                 "goal_offers_result": goal_offers_result}
+
+
 # ---------------------------------------------------------------- entry
 
 def run(cmd: str, payload: dict) -> dict:
@@ -1278,6 +1676,55 @@ def _dispatch(cmd: str, home: Path, data: Path, payload: dict) -> dict:
         return {"ok": True, **steering_preview(data, payload, now)}
     if cmd == "steering_save":
         return {"ok": True, **steering_save(data, payload, now)}
+    if cmd in ("conversations_state", "conversations_save"):
+        from ruby import conversations
+        try:
+            if cmd == "conversations_save":
+                return {"ok": True, **conversations.save(data, payload)}
+            summaries = None
+            with _store(data) as conn:
+                if conn is not None and _has(conn, "scans"):
+                    row = conn.execute("SELECT stores FROM scans ORDER BY id DESC LIMIT 1").fetchone()
+                    if row and row[0]:
+                        try:
+                            summaries = json.loads(row[0])
+                        except (TypeError, ValueError):
+                            summaries = None
+            return {"ok": True, "conversations": conversations.view(data, summaries)}
+        except conversations.ChoiceError as exc:
+            return {"ok": False, "code": str(exc)}
+        except controls.ControlsError as exc:
+            return {"ok": False, "code": exc.code}
+    if cmd == "prep_state":
+        return {"ok": True, **prep_state(data, now)}
+    if cmd == "prep_review":
+        return {"ok": True, **prep_review(data, payload, now)}
+    if cmd == "prep_offers":
+        return {"ok": True, **prep_offers_set(data, payload, now)}
+    if cmd in GOAL_COMMANDS:   # goal help: the "About your goals" list (facts and offers of legwork)
+        return {"ok": True, **GOAL_COMMANDS[cmd](data, payload, now)}
+    if cmd in ("calendar_state", "calendar_preview", "calendar_apply"):
+        import calendarctl
+        root = home.parent.parent
+        try:
+            if cmd == "calendar_state":
+                if payload:
+                    raise ValueError("invalid:field")
+                return {"ok": True, **calendarctl.state(root)}
+            if set(payload) != ({"op"} if cmd == "calendar_preview" else {"op", "revision"}):
+                raise ValueError("invalid:field")
+            if cmd == "calendar_preview":
+                return {"ok": True, "review": calendarctl.preview(root, payload["op"])}
+            return {"ok": True, "result": calendarctl.perform(root, payload["op"], expected=payload["revision"])}
+        except ValueError as exc:
+            code = str(exc)
+            return {"ok": False, "code": code if all(c.isalnum() or c in "_:" for c in code) else "calendar_unavailable"}
+        except Exception:
+            return {"ok": False, "code": "calendar_unavailable"}
+    if cmd == "dayplan_picks":
+        return {"ok": True, **dayplan_picks(data, now)}
+    if cmd == "dayplan_pick":
+        return {"ok": True, **dayplan_pick(data, payload, now)}
     if cmd == "ideas_preview":
         return {"ok": True, **ideas_preview(home, data, payload, now)}
     if cmd == "ideas_save":

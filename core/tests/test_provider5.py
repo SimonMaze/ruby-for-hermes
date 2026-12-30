@@ -16,6 +16,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from child_env import child_env
 from conftest import et
 from judge_helpers import MODEL, collectors, decision, task
 from missions.test_winjoin_support import WINDOWS, add_foreign_ace, assert_owner_only, restore_owner_only
@@ -492,7 +493,11 @@ def test_tick_keeps_work_content_local_and_honours_no_network(data_dir, monkeypa
     _setup(data_dir, CLOUD_R)
     rec = tick.run(now=T0, collectors=collectors({"todoist": [TASK, WORK]}),
                    judge_router=mb.router_factory(h)(data_dir))
-    assert (rec["decision"], rec["reason"]) == ("failed", "router:error:refused:privacy_excluded")
+    # issue #3: the WORK item is left out of the request (never sent) and the rest is judged
+    assert "privacy_excluded" not in str(rec["reason"]) and len(h.llm.calls) == 1
+    assert "Quarterly planning deck" not in json.dumps(h.llm.calls[0]["messages"])
+    assert "Renew library card" in json.dumps(h.llm.calls[0]["messages"])
+    h.llm.calls.clear()
     monkeypatch.setenv("RUBY_NO_NETWORK", "1")
     rec = tick.run(now=et(2026, 11, 23, 12, 0), collectors=collectors({"todoist": [task(3, "2026-11-23")]}),
                    judge_router=mb.router_factory(h)(data_dir))
@@ -555,13 +560,13 @@ def test_fresh_processes_use_real_hermes_config_consent_and_budget(data_dir, tmp
     _setup(data_dir, LOCAL_R)
     py = Path(AGENT) / "venv" / "bin" / "python"
     env = {"PATH": "/usr/bin:/bin", "HOME": str(tmp_path), "TMPDIR": str(tmp_path), "HERMES_HOME": str(hh),
-           "RUBY_DATA": str(data_dir), "PYTHONDONTWRITEBYTECODE": "1"}
+           "RUBY_DATA": str(data_dir), "PYTHONDONTWRITEBYTECODE": "1", "RUBY_NO_NETWORK": "0"}   # FRESH refuses sockets
     script = tmp_path / "fresh.py"
     script.write_text(FRESH)
 
     def run(mode, **extra):
         p = subprocess.run([str(py if py.exists() else sys.executable), str(script), str(CORE), AGENT, mode],
-                           env={**env, **extra}, capture_output=True, text=True, timeout=120)
+                           env=child_env({**env, **extra}), capture_output=True, text=True, timeout=120)
         assert p.returncode == 0, p.stderr[-2000:]
         return json.loads(p.stdout.strip().splitlines()[-1])
 

@@ -2,8 +2,12 @@
 
 Ruby can keep a small, local store of **inert context**: short items you hand it on purpose, such as a commitment
 from your notes or a summary of a conversation you exported yourself. Context is **off by default**. Nothing is
-collected automatically, nothing is sent anywhere, and an item never carries a permission, an action or a delivery
-right. Ruby never reads an item's text as an instruction.
+collected automatically, and an item never carries a permission, an action or a delivery right. Ruby never treats an
+item's text as an instruction.
+
+Storing an item doesn't show it to any model. A second setting, also off by default, lets Ruby's check-ins read live
+items with a model on this computer: see [Let check-ins read context](#let-check-ins-read-context-off-by-default).
+Conversation summaries are never shown to a model, with or without it.
 
 Everything below runs locally through `rubyctl.py context …` (or the standalone `core/ruby_context.py` with
 `RUBY_DATA=<workspace>`). Each call prints one JSON line on stdout and nothing on stderr. Exit `0` = done, `1` =
@@ -35,7 +39,8 @@ redirected path. The workspace must already exist; context never creates it.
    32 sources. An import from a source that is not allowed is refused `source_not_allowed` before its input is parsed.
 3. **Import.** One JSON object on stdin, at most 16 KiB (see the shapes below). Re-importing the same content is
    `unchanged`; a newer observation for the same `source/id` is `replaced`; an older one is refused `stale`. The same
-   id from another source is a separate item. At most 500 items.
+   id from another source is a separate item. At most 500 items unless you raise the limit
+   (see [Item limit](#item-limit)).
 4. **Review.** `list` shows metadata (`ref`, `kind`, timestamps, `chars`) and never the text. `preview` shows one
    item's text with control and format characters replaced by visible `<U+XXXX>` markers.
 5. **Suggest and give feedback.** `suggest` ranks only `commitment` items and only prints them
@@ -61,7 +66,7 @@ redirected path. The workspace must already exist; context never creates it.
      yours (`unsafe_storage`), or if `state.json` has tombstones but no `key_check` (`store_corrupt`). Ruby never makes
      a new key over existing tombstones. To recover, restore the key file from the same backup as `state.json`, or
      delete `<workspace>/context/` (which removes everything).
-   - Tombstones are bounded at 2000 per source (4 × the item limit). Once a source has 2000, `delete` still removes
+   - Tombstones are bounded at 2000 per source. Once a source has 2000, `delete` still removes
      items, but every import of an id that is not already stored from that source is refused `tombstones_full`
      until you `revoke` and re-allow it. A deletion that could not be recorded is never silently re-imported.
    - `revoke --source S` removes the source from the allowlist together with all of its items, feedback and
@@ -115,6 +120,85 @@ On **native Windows** the same rules are checked with the Windows security model
 On any other platform every context command is refused `unsupported_platform` before a lock module is loaded, and
 nothing is created.
 
+## Item limit
+
+The store holds 500 items by default. To allow more, add `"context_max_items"` to `judge.json` in Ruby's data folder,
+with a whole number from 500 to 2000 (for example `"context_max_items": 1000`). Remove the line to go back to 500.
+`context status` shows the limit beside the item count.
+
+- The limit only decides when a **new** item is refused (`store_full`). Items already stored can still be refreshed,
+  deleted and read.
+- With very long items, the 16 MiB file limit can come first. Imports are then refused `store_full` below the item
+  limit, and so is a longer version of an item you already hold. Reading, deleting, revoking and disabling still work.
+- If you lower it below the number of items you hold, nothing is lost and the store is not treated as damaged. Ruby
+  just refuses new items until enough have expired or been deleted.
+- A value outside 500-2000, one that isn't a whole number, or a `judge.json` that can't be read is refused
+  (`invalid_settings`) by `context status` and the import commands. A bad value also stops Ruby's check-ins until you
+  fix it, as any other bad value in `judge.json` does. No message tells you.
+- Ruby reads a store of up to 2000 items whatever the setting is. A store above 2000 is refused as `store_corrupt`.
+  Tombstones stay at 2000 per source, and the 16 MiB file limit is unchanged.
+
+**Going back to an older version.** An older version counts every item in the file, expired ones too, and refuses a
+store above 500 (`store_corrupt`). It also refuses a `judge.json` that has `context_max_items`. Before you go back:
+
+1. Bring the store down: `delete` items, `revoke` a source, or wait for items to expire.
+2. Run `rubyctl.py context status`. This also clears expired items out of the file. `items` must be 500 or less.
+3. Remove `context_max_items` from `judge.json`.
+
+If the line stays in `judge.json`, Ruby's check-ins stop, and so do the reminders and daily messages they send. No
+message tells you. If the store is still above 500, every context command is refused, including `purge`, `revoke`
+and `disable`, and check-ins run without context. Nothing is deleted: update again and it works as before.
+
+## Let check-ins read context (off by default)
+
+Add `"read_context": true` to `judge.json` in Ruby's data folder. Ruby then shows live items to its own local model
+when a check-in decides whether anything is worth a message. Remove the line or set it to `false` to stop. Without it,
+none of this code runs and the prompt is the same as before. Enabling the context store doesn't turn this on.
+
+**Which model.** Only one on this computer: the `llama.cpp` or `openai-local` client with a numeric loopback address
+(`127.0.0.1` or `::1`; not the name `localhost`) and no `api_key_env`. A model chosen through Hermes, a private-network
+address and an endpoint with a key never get context. If Ruby falls back to such an endpoint, that request goes out
+without it. Ruby can't see what listens behind a loopback address. If you tunnel that port to another computer or run
+a proxy on it, your context goes there.
+
+**Which items.** Live `commitment`, `preference` and `development` items from allowed sources, newest observation
+first: at most 8 items, 400 characters each and 3,000 characters together. With the `openai-local` client, a very full
+snapshot can leave no room for context; that check then runs without it and nothing says so. Never shown: conversation summaries (any
+`conversation` item and any id starting `conv:`; no setting changes this), items marked `done`, and items that look
+like they hold a password or token.
+
+**What Ruby does with them.** The items are background, marked as untrusted data. They can't be the subject of a
+message. When the model has seen context, Ruby keeps only its decision and which task, event or bill it picked. Code
+writes the message from that record, for example `Renew energy plan — due tomorrow.`, and drops the model's wording and
+anything else it returned. If code has no wording for the pick (a question, a mail, a work or private item), Ruby asks
+the model once more without context and uses that answer in the usual way. So expect plainer messages, and sometimes a
+second model request, while context is in use.
+
+**What is kept.** No item text, id or hash is written to Ruby's database, snapshots, check-in records, logs, learned
+facts, benchmarks or exports, and none is sent to chat or the overnight dream. What remains is the effect: that Ruby
+did or didn't send a reminder about one of your own tasks, and when. The model server you run may keep its own logs or
+prompt cache. Ruby doesn't control those.
+
+**Stopping.** Ruby reads the setting and the store again right before each request, after the answer, and right before
+a message is stored and sent. After `delete`, `revoke`, `disable`, `feedback --label done` or expiry, an item is out of
+the next request. An answer that is already on its way is thrown away. There is no clean-up job because there is no
+copy. Two things are not undone: a reminder already sent, and a check that stayed quiet. After a quiet check Ruby looks
+again when something changes, or after `max_silence_h` (3 hours by default). Adding or refreshing an item doesn't start
+a check by itself.
+
+**Finished is not forgotten.** Marking an item `done`, or letting it expire, stops Ruby from showing it. A 👍 or 👎 you
+gave Ruby's own message stays, because it is about your task and holds nothing from the item. `revoke` and `delete`
+also leave that rating alone, and remove the item, its text and the marks stored with it.
+
+**Live messages go by iMessage only.** Items have no lane, and Ruby treats content of unknown lane as work. A message
+decided with context is therefore sent by iMessage and never falls back to Telegram, and so are later messages about
+the same item while the first one is still in the prompt (`thread_days`, 7 by default). In live mode without an
+iMessage connection, Ruby doesn't read context at all and messages go out as before. Practice mode reads it either way.
+
+If Ruby can't use the store (for example `unsafe_storage`), the check-in runs without context and doesn't say so. Check
+with `rubyctl.py context status`. Ruby 0.21.1 and older refuse a `judge.json` that has `read_context` and pause their
+checks, so remove the line before you go back.
+
 ## Item shape: `ruby-context/v1`
 
 Exactly these keys: `schema` (`"ruby-context/v1"`), `source` (must equal `--source`), `id`
@@ -159,6 +243,8 @@ The command reads stdin only, opens no file or database, starts no process and m
   importing.
 - One object per call; there is no batch import, no watch mode and no scheduled import.
 - Conversation items are stored for local review only: they do not feed suggestions, check-ins, prompts or models.
+- Reading context in check-ins was tested with invented items and written-in-advance model answers. How well a real
+  model uses it was not measured.
 - An item imported with `import` under an id starting `conv:` shares the identity of a summary with the same
   conversation id from the same source.
 - Windows: Ruby does not repair a loose ACL. A workspace whose inherited ACL lets another account write is

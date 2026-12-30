@@ -372,7 +372,7 @@ def test_vendored_imsgcore_matches_its_manifest_and_the_standalone_repo():
         assert hashlib.sha256((core / name).read_bytes()).hexdigest() == manifest[name]
     import os
     plugin = os.environ.get("RUBY_IMSG_PLUGIN_DIR")
-    sibling = (Path(plugin) if plugin else REPO.parent / "ruby-imsg" / "ruby_imsg") / "imsgcore"
+    sibling = (Path(plugin) if plugin else REPO / "plugins" / "ruby_imsg") / "imsgcore"
     if not sibling.is_dir():
         pytest.skip("no standalone ruby_imsg plugin to compare (set RUBY_IMSG_PLUGIN_DIR)")
     assert sorted(p.name for p in sibling.glob("*.py")) == files
@@ -405,3 +405,15 @@ def test_mixed_channel_source_is_malformed():
     from ruby.hands import authority
     assert not authority.check_source({"chat_id": CHAT, "message_id": "imsg:A1B2C3D4", "user_id": USER})
     assert authority.check_source({"chat_id": CHAT, "message_id": "901", "user_id": USER})
+
+
+def test_output_reply_is_not_consent(world, monkeypatch):
+    write_binding(world.home, world.fake)
+    conn, oid, pid = _sent_ask(world)
+    hook = _hook(world, monkeypatch)
+    for i, text in enumerate(("👍", "That was not helpful.")):
+        result = hook.call(_ev(text, reply_to="G-ASK", mid=f"A1B2C3D4-000{i}"), T0 + timedelta(minutes=2))
+        assert result == {"action": "skip", "reason": "ruby_feedback"}
+        row = conn.execute("SELECT label, source FROM feedback WHERE offer_id=?", (oid,)).fetchone()
+        assert tuple(row) == (("useful", "not_useful")[i], "reply")
+    assert not grants(world.root)

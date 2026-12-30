@@ -10,6 +10,7 @@ Run with Hermes' own Python so the supported cron store API (file-locked, same a
   ~/.hermes/hermes-agent/venv/bin/python rubyctl.py upgrade   [--hermes-home ~/.hermes] [--dry-run] [--force]
   ~/.hermes/hermes-agent/venv/bin/python rubyctl.py reschedule [--hermes-home ~/.hermes] [--dry-run]   # v4: jobs -> jobs.json grid + tz
   ~/.hermes/hermes-agent/venv/bin/python rubyctl.py status|verify [--hermes-home ~/.hermes]
+  HERMES_HOME=<synthetic-root>/profiles/ruby python rubyctl.py practice inspect|opt-in|pause|correct|forget|revoke [TOKEN]
   ~/.hermes/hermes-agent/venv/bin/python rubyctl.py hold|unhold   [--hermes-home ~/.hermes]
   ~/.hermes/hermes-agent/venv/bin/python rubyctl.py uninstall [--hermes-home ~/.hermes] [--dry-run]
   ~/.hermes/hermes-agent/venv/bin/python rubyctl.py facts list|show <id>|forget <id> [--json] [--data-dir DIR]
@@ -21,18 +22,29 @@ Run with Hermes' own Python so the supported cron store API (file-locked, same a
   ~/.hermes/hermes-agent/venv/bin/python rubyctl.py dream status [--json] | run --dry-run   [--data-dir DIR]
   ~/.hermes/hermes-agent/venv/bin/python rubyctl.py level [--json] | level set <type> <practice|ask|act> [--by NAME] [--override]
   ~/.hermes/hermes-agent/venv/bin/python rubyctl.py hands install|upgrade|status|verify|uninstall [--dry-run] [--json] [--force]
+  ~/.hermes/hermes-agent/venv/bin/python rubyctl.py calendar install|upgrade|status|verify|uninstall|on|off|remove-all
   ~/.hermes/hermes-agent/venv/bin/python rubyctl.py hands undo <undo_token>   (S10: queue an undo for hands)
   ~/.hermes/hermes-agent/venv/bin/python rubyctl.py missions status|enable|disable|remove|recover [--dry-run] [--json]
                  (Beta 5: the optional mission job; install never creates it, and registering it authorizes nothing)
   ~/.hermes/hermes-agent/venv/bin/python rubyctl.py patterns list [--all] [--json] | export <file> [--all] | import <file>
                  | retire <id> | learn-gym <outcomes.jsonl>   (S13 learned need-patterns) [--data-dir DIR]
                  | reaudit [--apply] [--json]   (S13.1: remove false recurring-completion misses; dry run by default)
-  ~/.hermes/hermes-agent/venv/bin/python rubyctl.py notices status|review | select PLATFORM --confirm CODE
-                 | disconnect --revision REV | api   (W2 native notices for the ruby profile; api: one JSON request on
+  ~/.hermes/hermes-agent/venv/bin/python rubyctl.py channels status|select|work-on|work-off|disconnect
+                 [--choice CODE] [--confirmation CODE] [--hermes-home DIR]
+  ~/.hermes/hermes-agent/venv/bin/python rubyctl.py notices status|review | feedback TAG helpful|not-helpful
+                 | select PLATFORM --confirm CODE
+                 | disconnect --revision REV | resume --revision REV | api   (W2 native notices for the ruby profile; api: one JSON request on
                  stdin, one status or {"error": code} line on stdout)
+  ~/.hermes/hermes-agent/venv/bin/python rubyctl.py monitor status | enable --to PLATFORM [--own-scheduler] | test
+                 | disable   (opt-in alert when Ruby's scheduled checks stop; run by the OS scheduler, not Hermes)
   ~/.hermes/hermes-agent/venv/bin/python rubyctl.py goals list|show|create|update|progress|note|milestone-add|milestone-done
                  |complete|delete [options as ruby_goals.py] | import [--apply]   (Goals Slice 1; P0 import dry run by
                  default) [--json] [--data-dir DIR]
+  ~/.hermes/hermes-agent/venv/bin/python rubyctl.py goals on|off   (let goals be added and changed; off keeps them readable)
+  ~/.hermes/hermes-agent/venv/bin/python rubyctl.py goals help [status] | check|fact|offers on|off   (goal help: three
+                 optional additions, all off until turned on; `goals help` alone shows which are on)
+  ~/.hermes/hermes-agent/venv/bin/python rubyctl.py notes status|on|off   (whether Ruby's check-ins and daily messages use
+                 the "What Ruby should bring up" notes). A brand-new install starts with both on; upgrade changes neither
 
 Native Windows: the same commands with Hermes' Windows layout (default home %LOCALAPPDATA%\\hermes, venv\\Scripts):
   & "$env:LOCALAPPDATA\\hermes\\hermes-agent\\venv\\Scripts\\python.exe" core\\rubyctl.py status
@@ -70,6 +82,7 @@ import hashlib
 import io
 import json
 import os
+import platform
 import re
 import shutil
 import stat
@@ -81,11 +94,14 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parent
 sys.path.insert(0, str(REPO))
 from ruby.paths import LEGACY_STATE_NAMES, STATE_NAMES  # noqa: E402  (single source of Ruby's state names)
+from ruby.imsgcore import config as imsg_config, outbound as imsg_outbound
+from ruby.imsgcore.rpc import RpcSession as ImsgRpcSession
 
 PROFILE = "ruby"
 PLUGIN = "ruby_feedback"
 MODEL_PLUGIN = "ruby_model"   # W9 pack9: installed with Ruby, enabled only by the user (never by rubyctl)
-PLUGINS = (PLUGIN, MODEL_PLUGIN)
+IMSG_PLUGIN = "ruby_imsg"
+PLUGINS = (PLUGIN, MODEL_PLUGIN, IMSG_PLUGIN)
 # Hermes' config schema 21 made plugins opt-in; its 20 -> 21 migration grandfathers every plugin found in the
 # profile's plugins/ dir into plugins.enabled when the config has an explicit older version and no such list.
 HERMES_OPT_IN_CONFIG = 21
@@ -94,21 +110,26 @@ LEGACY_TICK = "*/30 8-22 * * *"   # pre-v4 tick grid: still valid (narrower) unt
 # S10: the executor, its Todoist write adapter and its action log ship only to the ruby-hands profile
 # (``rubyctl hands install``); Ruby's own install carries just the text-free protocol and the queue writer.
 HANDS_ONLY = frozenset({"ruby/hands/executor.py", "ruby/hands/todoist.py", "ruby/hands/log.py"})
+# T7: the prep worker's network code (search / page adapters and the pipeline) ships only to the ruby-prep profile
+# (``prepctl.py install``); Ruby's own install carries the Ruby-side prep modules only.
+PREP_ONLY = frozenset({"ruby/prep/worker.py", "ruby/prep/adapters.py"})
 # Beta 5: the optional mission job's registry and the mission ledger are Ruby state too (archived on uninstall).
 MISSION_STATE_NAMES = ("mission_job", "missions")
 MISSION_VERBS = ("status", "enable", "disable", "remove", "recover")
 # W2 native notices: the guarded no-agent entry ``ruby.native_jobs`` pins its one notice job to (packaged here), the
 # ``notices api`` request bound and the exact status vocabulary it passes through.
 NOTICE_ENTRY = "ruby_notice.py"
-NOTICE_STATES = ("off", "active", "changed", "unavailable", "invalid", "held")
+MONITOR_STATE_NAMES = ("check-monitor.json", "check-monitor.lock")   # ruby.check_monitor (issue #25)
+NOTICE_STATES = ("off", "active", "paused", "changed", "unavailable", "invalid", "held")
 NOTICE_REQUEST_MAX = 4096
 NOTICE_VALUE_MAX = 256
 
 
 def state_names() -> tuple[str, ...]:
-    """Every workspace entry uninstall archives: ruby.paths' names plus the mission ones (deduplicated)."""
+    """Every workspace entry uninstall archives: ruby.paths' names plus the mission and check monitor ones
+    (deduplicated)."""
     base = tuple(STATE_NAMES) + tuple(LEGACY_STATE_NAMES)
-    return base + tuple(n for n in MISSION_STATE_NAMES if n not in base)
+    return base + tuple(n for n in MISSION_STATE_NAMES + MONITOR_STATE_NAMES if n not in base)
 
 
 # ---------------------------------------------------------------- platform (native Windows port)
@@ -272,12 +293,19 @@ def sources() -> dict[str, Path]:
            "ruby_handling.py": REPO / "ruby_handling.py",  # tick focus: handling markers (Ruby's chat agent)
            "ruby_goals.py": REPO / "ruby_goals.py",  # Goals Slice 1: the chat agent's goal entry
            "ruby_controls_goals.py": REPO / "ruby_controls_goals.py",  # Controls v5: Goals/Ideas/Steering bridge
+           "ruby_goal_check.py": REPO / "ruby_goal_check.py",  # goal help: the goal check at entry (Controls route only)
+           "ruby_goal_fact.py": REPO / "ruby_goal_fact.py",  # goal help: one fact and offers (dream external stage)
            "ruby_ideas_run.py": REPO / "ruby_ideas_run.py",  # Ideas engine v1: fixed no-agent routine runner
            "ruby_anticipate.py": REPO / "ruby_anticipate.py",  # P1: anticipation pass (dream external stage, log only)
            "ruby_missions.py": REPO / "ruby_missions.py",  # Beta 5: fixed entry of the optional mission job
+           "ruby_monitor.py": REPO / "ruby_monitor.py",  # opt-in check monitor, run by the OS scheduler
            NOTICE_ENTRY: REPO / NOTICE_ENTRY}  # W2: guarded entry of the native notice job (ruby.native_jobs)
+    out.update({"calendarctl.py": REPO / "calendarctl.py", "rubyctl.py": REPO / "rubyctl.py",
+                "ruby_calendar.py": REPO / "scripts" / "ruby_calendar.py"})
+    for name in ("__init__.py", "plugin.yaml"):   # #43: the assistant plugin, copied by Controls only (never loaded here)
+        out[f"plugins/ruby_relay/{name}"] = REPO / "plugins" / "ruby_relay" / name
     for src in sorted((REPO / "ruby").rglob("*.py")):  # subpackages too (ruby/collectors/ since S2)
-        if "__pycache__" not in src.parts and src.relative_to(REPO).as_posix() not in HANDS_ONLY:
+        if "__pycache__" not in src.parts and src.relative_to(REPO).as_posix() not in HANDS_ONLY | PREP_ONLY:
             out[src.relative_to(REPO).as_posix()] = src
     for src in sorted((REPO / "ruby" / "packs").glob("*.json")):  # S13: shipped pattern packs (none in the repo)
         out[src.relative_to(REPO).as_posix()] = src
@@ -291,7 +319,7 @@ def plugin_sources(names: tuple[str, ...] = PLUGINS) -> dict[str, Path]:
     out: dict[str, Path] = {}
     for name in names:
         root = REPO / "plugins" / name
-        out.update({f"{name}/{p.name}": p for p in sorted(root.iterdir())
+        out.update({f"{name}/{p.relative_to(root).as_posix()}": p for p in sorted(root.rglob("*"))
                     if p.is_file() and p.suffix in (".py", ".yaml")})
     return out
 
@@ -308,12 +336,13 @@ def paths(home: Path) -> dict:
             "jobs_json": profile / "cron" / "jobs.json", "backups": profile / "cron" / "backups",
             "archive": profile / "ruby-archive", "plugins": profile / "plugins", "plugin_dir": profile / "plugins" / PLUGIN,
             "model_plugin_dir": profile / "plugins" / MODEL_PLUGIN,
+            "imsg_plugin_dir": profile / "plugins" / IMSG_PLUGIN,
             "config_yaml": profile / "config.yaml", "root_plugin": home / "plugins" / PLUGIN,
             "root_model_plugin": home / "plugins" / MODEL_PLUGIN}
 
 
 def _plugin_dir(P: dict, name: str) -> Path:
-    return P["plugin_dir"] if name == PLUGIN else P["model_plugin_dir"]
+    return P["plugins"] / name
 
 
 def targets(P: dict) -> dict[str, Path]:
@@ -347,7 +376,9 @@ def plugin_cli(profile: Path, verb: str, name: str = PLUGIN) -> tuple[bool, str]
     for timeout in (120, 300):
         try:
             r = subprocess.run(cmd, capture_output=True, text=True, env=env, stdin=subprocess.DEVNULL, timeout=timeout)
-            return r.returncode == 0, (r.stdout + r.stderr).strip()[-300:]
+            if r.returncode != 0:   # Hermes prints its refusal on stdout (then a traceback on stderr): show its start
+                return False, (r.stdout.strip() or r.stderr.strip())[:300]
+            return True, (r.stdout + r.stderr).strip()[-300:]
         except subprocess.TimeoutExpired:
             continue
         except OSError as exc:
@@ -397,7 +428,7 @@ def plugin_listed_enabled(P: dict, name: str = PLUGIN) -> bool:
     return name in plugin_lists(P)[0]
 
 
-def model_plugin_hazards(P: dict) -> list[str]:
+def model_plugin_hazards(P: dict, name: str = MODEL_PLUGIN) -> list[str]:
     """Why placing (or keeping) the ``ruby_model`` files would let Hermes load it without the user's own enable, or
     load it outside the ruby profile; ``[]`` when safe. Read-only. Checked by install and upgrade before anything is
     written, and by verify.
@@ -408,13 +439,14 @@ def model_plugin_hazards(P: dict) -> list[str]:
     - a config with an explicit ``_config_version`` below Hermes' opt-in schema and no ``plugins.enabled`` list:
       Hermes' next config migration grandfathers every plugin in the profile's ``plugins/`` into ``plugins.enabled``.
     """
+    root = P["profile"].parents[1] / "plugins" / name
     out = []
-    if os.path.lexists(P["root_model_plugin"]):
-        out.append(f"{MODEL_PLUGIN} is in the root plugins dir ({P['root_model_plugin']}); the root profile would load "
+    if os.path.lexists(root):
+        out.append(f"{name} is in the root plugins dir ({root}); the root profile would load "
                    "it. Remove that copy (Ruby installs it for the ruby profile only)")
-    missing = [rel for rel in plugin_sources((MODEL_PLUGIN,)) if not (P["plugins"] / rel).exists()]
-    if missing and model_plugin_enabled(P):
-        out.append(f"{MODEL_PLUGIN} is on plugins.enabled in {P['config_yaml']} but its files are not installed: "
+    missing = [rel for rel in plugin_sources((name,)) if not (P["plugins"] / rel).exists()]
+    if missing and _effectively_enabled(P, name):
+        out.append(f"{name} is on plugins.enabled in {P['config_yaml']} but its files are not installed: "
                    "installing them would activate it without your step. Remove it from plugins.enabled "
                    "(or run `rubyctl uninstall`, which disables it through Hermes' CLI), then retry")
     doc = _profile_config(P)
@@ -425,7 +457,7 @@ def model_plugin_hazards(P: dict) -> list[str]:
         if not listed and isinstance(ver, int) and not isinstance(ver, bool) and ver < HERMES_OPT_IN_CONFIG:
             out.append(f"{P['config_yaml']} predates Hermes' opt-in plugins (_config_version {ver}) and has no "
                        f"plugins.enabled list: Hermes' config migration would enable every plugin in {P['plugins']}, "
-                       f"{MODEL_PLUGIN} included. Give it an explicit plugins.enabled list first, then retry")
+                       f"{name} included. Give it an explicit plugins.enabled list first, then retry")
     return out
 
 
@@ -512,6 +544,13 @@ RUBYCTL_CRON_CALLS = {
 }
 
 
+def compat_warning_lines(agent_dir) -> list[str]:
+    """Soft Hermes-compat warnings (degraded native delivery) as printed lines for
+    status / verify. Warnings only: a working fallback is not a dead assistant."""
+    from ruby import compat
+    return [f"WARNING: {w}" for w in compat.soft_problems(agent_dir)]
+
+
 def hermes_incompatibility(P: dict) -> str | None:
     """``None`` when this Hermes' ``cron.jobs`` offers every function Ruby uses with a call shape Ruby supports
     (signatures are read, nothing is called); else the reason (``"Hermes at <dir>: it lacks …"``), naming what is
@@ -531,6 +570,10 @@ def hermes_incompatibility(P: dict) -> str | None:
         elif not ideas._binds(fn, call) and name not in bad:
             bad.append(name)
     if not missing and not bad:
+        from ruby import compat
+        probs = compat.hard_problems(agent_dir())   # hook renames + version range (ruby/compat.py)
+        if probs:
+            return "Hermes at " + str(agent_dir()) + ": " + " ".join(probs)
         return None
     what = []
     if missing:
@@ -556,7 +599,7 @@ def _manifest_entry_problem(P: dict, f) -> str | None:
     ``plugins/ruby_feedback/`` or ``plugins/ruby_model/``, no link below the profile), or ``None``."""
     p = Path(f) if isinstance(f, str) else None
     if (p is None or not p.is_absolute() or ".." in p.parts
-            or not any(root in p.parents for root in (P["scripts"], P["plugin_dir"], P["model_plugin_dir"]))):
+            or not any(root in p.parents for root in (P["scripts"], P["plugin_dir"], P["model_plugin_dir"], P["imsg_plugin_dir"]))):
         return f"manifest file entry outside the Ruby profile: {f}"
     if _linked_below_profile(P, p):
         return f"manifest file entry goes through a link: {f}"
@@ -669,6 +712,69 @@ def _install_mode_plan(data: Path, shadow: bool, live: bool = False) -> str:
     return "mode shadow (practice mode, install default; live needs `install --live` or `mode pilot`)"
 
 
+# The two owner switches of Goals and of the "What Ruby should bring up" notes. Controls never writes them.
+GUIDANCE = {"goals": "goals", "notes": "steering"}
+
+
+def _guidance_switch(kind: str) -> tuple[str, str]:
+    from ruby import goals, steering
+    return (goals.SWITCH_FILE, goals.SCHEMA_ID) if kind == "goals" else (steering.SWITCH_FILE, steering.SWITCH_SCHEMA)
+
+
+def _guidance_mode(data: Path, kind: str) -> str:
+    """``on`` / ``off`` / ``invalid`` as Ruby itself reads the switch."""
+    from ruby import goals, steering
+    if kind == "goals":
+        try:
+            return goals.load_switch(data)
+        except goals.GoalError:
+            return "invalid"
+    mode = steering.switch(data)
+    return mode if mode in steering.MODES else "invalid"
+
+
+def _set_guidance(data: Path, kind: str, mode: str) -> None:
+    from ruby import controls
+    name, schema = _guidance_switch(kind)
+    controls._atomic_write(controls._cdir(data, create=True), name, {"schema": schema, "mode": mode})
+
+
+def _never_had_ruby(P: dict) -> bool:
+    """Nothing Ruby keeps is here, not even one file: only then does install turn Goals and the notes on. Uninstall
+    leaves ``controls/``, ``goals/`` and the notes page in the workspace, so a reinstall is not new."""
+    from ruby import goals, steering
+    names = (*state_names(), "controls", goals.GOALS_DIR, steering.FILE)
+    return not any(os.path.lexists(P["data"] / n) for n in names) and not os.path.lexists(P["profile"] / "ruby-archive")
+
+
+def _open_guidance_store(data: Path) -> None:
+    """The store a goal needs, created empty when there is none. Called before ``controls/`` exists: opening a store
+    makes the workspace owner-only only while it holds nothing but Ruby's own files. Never through a link."""
+    from ruby import controls, store
+    p = store.db_path(data)
+    if os.path.lexists(p):
+        if not stat.S_ISREG(os.lstat(p).st_mode):
+            raise controls.ControlsError("unsafe_path")
+        if os.lstat(p).st_size:   # an empty file is a creation that was cut short: finished below
+            return
+    store.open_store(data).close()
+
+
+def _start_guidance(data: Path) -> str:
+    """Brand-new install: an empty store and both switches on. A failure here never fails the install: it leaves both
+    as the commands can still set them, and says so."""
+    import sqlite3
+    from ruby import controls
+    try:
+        _open_guidance_store(data)
+        for kind in GUIDANCE:
+            _set_guidance(data, kind, "on")
+    except (controls.ControlsError, OSError, sqlite3.Error) as exc:
+        return (f"goals and notes: could not be turned on ({type(exc).__name__}); "
+                "run `rubyctl.py goals on` and `rubyctl.py notes on` after the install")
+    return "goals and notes: on (new install)"
+
+
 def _scheduler_safe(P: dict) -> bool:
     """Fail closed: every scheduler-touching command (install, upgrade, reschedule, uninstall, status, verify) first
     proves Ruby's scheduler guard can read the profile cron store safely. A guard that cannot even load on this
@@ -689,6 +795,109 @@ def _scheduler_safe(P: dict) -> bool:
         print(f"REFUSED: unsafe or unreadable Ruby scheduler (platform_unsupported: {type(exc).__name__})")
         return False
     return True
+
+
+# Zone names this computer may report under an old name (ICU still uses some), and the UTC family, mapped to the
+# current IANA name the install note gives. The same list as ZONE_RENAMED in controls/desktop/plugin.js (the Setup step's
+# pre-fill and the Schedule zone picker); tests/test_install_zone_question.py compares the two.
+ZONE_RENAMED = {
+    "Asia/Calcutta": "Asia/Kolkata", "Asia/Katmandu": "Asia/Kathmandu", "Asia/Saigon": "Asia/Ho_Chi_Minh",
+    "Asia/Rangoon": "Asia/Yangon", "Europe/Kiev": "Europe/Kyiv", "America/Godthab": "America/Nuuk",
+    "Atlantic/Faeroe": "Atlantic/Faroe", "Asia/Ulan_Bator": "Asia/Ulaanbaatar", "Pacific/Enderbury": "Pacific/Kanton",
+    "Pacific/Truk": "Pacific/Chuuk", "Pacific/Ponape": "Pacific/Pohnpei", "Asia/Dacca": "Asia/Dhaka",
+    "Asia/Thimbu": "Asia/Thimphu",
+    "America/Buenos_Aires": "America/Argentina/Buenos_Aires", "America/Cordoba": "America/Argentina/Cordoba",
+    "America/Catamarca": "America/Argentina/Catamarca", "America/Jujuy": "America/Argentina/Jujuy",
+    "America/Mendoza": "America/Argentina/Mendoza", "America/Indianapolis": "America/Indiana/Indianapolis",
+    "America/Louisville": "America/Kentucky/Louisville", "America/Coral_Harbour": "America/Atikokan",
+    "Africa/Asmera": "Africa/Asmara",
+    **dict.fromkeys(("Etc/UTC", "Etc/UCT", "Etc/GMT", "Etc/GMT0", "Etc/GMT+0", "Etc/GMT-0", "Etc/Greenwich",
+                     "Etc/Universal", "Etc/Zulu", "GMT", "GMT0", "GMT+0", "GMT-0", "Greenwich", "UCT", "Universal",
+                     "Zulu"), "UTC"),
+}
+
+
+def _zone_file_name(path: str) -> str:
+    """The zone a tz file path names (``.../zoneinfo/Area/City`` -> ``Area/City``), or "". A path outside a zoneinfo
+    tree (such as /etc/localtime) is followed link by link until the first path inside a zoneinfo tree, and no further:
+    a zone file that is itself a tz link (Europe/Oslo -> Berlin) keeps its own name, as the computer's settings chose it."""
+    for _ in range(40):   # a link loop (or a very long chain) reads as unread
+        if "/zoneinfo/" in path:
+            return path.rsplit("/zoneinfo/", 1)[1]
+        try:
+            target = os.readlink(path)
+        except OSError:
+            return ""
+        path = os.path.normpath(os.path.join(os.path.dirname(path), target))
+    return ""
+
+
+# tz backward links whose tz target is a zone merged across countries, while ICU (and so Ruby Controls) names the
+# country's own zone (Iceland -> Atlantic/Reykjavik, not Africa/Abidjan). Found by comparing every tz name with node 24 /
+# ICU 79.1; every other link maps to its tz target the same way ICU does.
+_LINK_COUNTRY_ZONE = {"Iceland": "Atlantic/Reykjavik", "Africa/Timbuktu": "Africa/Bamako",
+                      "America/Virgin": "America/St_Thomas", "Antarctica/South_Pole": "Antarctica/McMurdo",
+                      "Atlantic/Jan_Mayen": "Arctic/Longyearbyen", "Pacific/Yap": "Pacific/Chuuk"}
+
+
+def _zone_names():
+    """``(zone.tab names, {link: target})`` from the tz database this Python reads zones from (its TZPATH, then the
+    ``tzdata`` package), or None when no zone.tab is found. zone.tab plus UTC is the list Ruby Controls offers (ICU's
+    zones under their current names); the links (tzdata.zi ``L`` lines) say which zone an old name points to."""
+    import zoneinfo
+    tab = links = None
+    for d in zoneinfo.TZPATH:
+        try:
+            tab = (Path(d) / "zone.tab").read_text(encoding="utf-8")
+        except (OSError, ValueError):
+            continue
+        try:
+            links = (Path(d) / "tzdata.zi").read_text(encoding="utf-8")
+        except (OSError, ValueError):
+            links = ""
+        break
+    if tab is None:
+        try:
+            from importlib import resources
+            root = resources.files("tzdata").joinpath("zoneinfo")
+            tab = root.joinpath("zone.tab").read_text(encoding="utf-8")
+            try:
+                links = root.joinpath("tzdata.zi").read_text(encoding="utf-8")
+            except (OSError, ValueError):
+                links = ""
+        except Exception:  # noqa: BLE001 — no tzdata package: no list
+            return None
+    names = frozenset(f[2] for f in (line.rstrip("\r\n").split("\t") for line in tab.splitlines())
+                      if len(f) >= 3 and not f[0].startswith("#"))
+    pairs = {}
+    for line in links.splitlines():
+        f = line.split()
+        if len(f) == 3 and f[0] == "L":
+            pairs[f[2]] = f[1]
+    return names, pairs
+
+
+def _computer_zone(raw: str) -> tuple[str | None, str]:
+    """The zone Ruby Controls would fill in for a computer on ``raw`` -> ``(name, "")``, or ``(None, "unread")`` /
+    ``(None, "unsupported")`` as Controls' ``startComputerZone`` says. Controls gets the zone from ICU, which names a
+    tz link by its main zone (US/Eastern -> America/New_York), maps it through ZONE_RENAMED and fills it in only when
+    its list offers it, so: a zone.tab name (or UTC) stays, a link is followed to its zone, anything else is not used."""
+    if not raw:
+        return None, "unread"
+    names = _zone_names()
+    if names is None:
+        return None, "unread"
+    tab, links = names
+    name = ZONE_RENAMED.get(raw) or _LINK_COUNTRY_ZONE.get(raw, raw)
+    for _ in range(8):
+        if name == "UTC" or name in tab:
+            return name, ""
+        if name not in links:
+            break
+        name = ZONE_RENAMED.get(links[name], links[name])
+    if not re.fullmatch(r"UTC|[A-Za-z][A-Za-z0-9_+\-]*(/[A-Za-z0-9_+\-]+)+", ZONE_RENAMED.get(raw, raw)):
+        return None, "unread"
+    return None, "unsupported"
 
 
 def install(home: Path, dry: bool, shadow: bool = False, live: bool = False, activate: bool = False, production: bool = False) -> int:
@@ -725,7 +934,7 @@ def install(home: Path, dry: bool, shadow: bool = False, live: bool = False, act
             problems.append(f"file exists and differs: {dst}")
     if P["root_plugin"].exists():
         problems.append(f"{PLUGIN} is installed in the root plugins dir ({P['root_plugin']}); it must be ruby-only")
-    problems += model_plugin_hazards(P)
+    problems += model_plugin_hazards(P) + model_plugin_hazards(P, IMSG_PLUGIN)
     model_was_enabled = model_plugin_enabled(P)
     cj = cron_api(P["profile"])
     existing = list(ideas.snapshot(P["profile"]).values())
@@ -738,8 +947,43 @@ def install(home: Path, dry: bool, shadow: bool = False, live: bool = False, act
     if problems:
         print("REFUSED:\n  " + "\n  ".join(problems))
         return 2
+
+    def zone_question() -> list[str]:
+        """Issue #3: no zone was ever chosen here (no settings file), so ask for one, naming this computer's own zone
+        under its current name. Text only: nothing is saved; the person chooses and confirms it in Ruby Controls."""
+        from ruby import hours as H
+        raw = os.environ.get("TZ", "").lstrip(":")
+        if not raw or raw.startswith("/"):   # no TZ (or a file path): the zone file the computer's clock uses
+            raw = _zone_file_name(raw or "/etc/localtime")
+        name, why = _computer_zone(raw)
+        where = "choose yours in Ruby Controls under Setup, in First goal and topics, or under Schedule"
+        out = [f"time zone: not chosen yet; Ruby uses {zone} until you choose one."]
+        if why == "unread":
+            return out + [f"This computer's time zone could not be read, so nothing is filled in. Please {where}."]
+        try:
+            if name is None:
+                raise H.HoursError("invalid:hours_timezone")
+            H.zone(name)
+        except H.HoursError:
+            return out + [f"This computer's time zone ({raw}) is not one Ruby can use, so nothing is filled in. "
+                          f"Please {where}."]
+        if name == zone:
+            return out + [f"This computer is on {name} too. To use another zone, choose it in Ruby Controls under Setup, "
+                          "in First goal and topics, or under Schedule. Nothing is saved until you confirm it there."]
+        return out + [f"This computer is on {name}. Ruby Controls asks for it under Setup, in First goal and topics, "
+                      f"filled in with {name}, if you have no goals or notes yet; otherwise choose it under Schedule. "
+                      "Nothing is saved until you confirm it there.",
+                      f"After you save a zone other than {zone}, run `rubyctl.py reschedule` so the evening summary and "
+                      "overnight jobs follow it."]
+
+    ask_zone = zone_question() if zsrc == "legacy default" else []
     plan = [f"copy {src.relative_to(REPO)} -> {dst}" for dst, src in targets(P).items()]
     plan.append(f"config: {_install_mode_plan(P['data'], shadow, live)}")
+    if ask_zone:
+        plan.append(" ".join(ask_zone))
+    new_here = _never_had_ruby(P)
+    if new_here:
+        plan.append("goals and notes: on (new install); turn off with `goals off` / `notes off`")
     if production:   # planning firewall: strict production policy + store binding, checked before anything is written
         from ruby import planning_boundary
         ok, lines = planning_boundary.provision(P["data"], datetime.now().astimezone(), dry=True)
@@ -779,6 +1023,10 @@ def install(home: Path, dry: bool, shadow: bool = False, live: bool = False, act
         print("\n".join(lines))
         if not ok:
             return 2
+    if new_here:
+        from ruby import conversations
+        conversations.install_default(P["data"], home)
+        print(_start_guidance(P["data"]))
     for dst_s, src in targets(P).items():
         dst = Path(dst_s)
         dst.parent.mkdir(parents=True, exist_ok=True)
@@ -797,6 +1045,8 @@ def install(home: Path, dry: bool, shadow: bool = False, live: bool = False, act
     if not activate:
         print("jobs: created PAUSED (practice default). Nothing runs until you opt in: "
               f"{with_profile_home(P['profile'], 'hermes cron resume <job id>')} for each job listed below.")
+    if ask_zone:
+        print("\n  ".join(ask_zone))
     return verify_installed(home, cj)
 
 
@@ -888,6 +1138,8 @@ def verify_installed(home: Path, cj=None) -> int:
                     bad.append(f"Ideas job missing or changed: {row['id']}")
                 else:
                     idea_jobs.append(row["job_id"])
+                    if zone is not None and ideas.routine_zone(row) != zone:   # still runs, on its earlier clock
+                        pending.append(f"routine {row['id']} still on {ideas.routine_zone(row)}")
             if reg.get("pending") is not None:
                 bad.append("interrupted Ideas commit")
         except ideas.IdeasError:
@@ -917,7 +1169,7 @@ def verify_installed(home: Path, cj=None) -> int:
     if P["root_plugin"].exists():
         bad.append(f"{PLUGIN} also present in the root plugins dir: {P['root_plugin']}")
     print(model_plugin_line(P))
-    bad += model_plugin_hazards(P)
+    bad += model_plugin_hazards(P) + model_plugin_hazards(P, IMSG_PLUGIN)
     if total != expected:
         bad.append(f"profile job count {total} != expected {expected}")
     if bad:
@@ -1091,7 +1343,9 @@ def missions_cmd(home: Path, rest: list[str], dry: bool, as_json: bool) -> int:
 def reschedule(home: Path, dry: bool) -> int:
     """Controls v4 (P1.4): bring the schedule and timezone of Ruby's EXISTING jobs to ``jobs/jobs.json`` (the full-day
     tick grid, Ruby's clock pinned per job) through the supported cron API (``update_job``). A separate, explicit
-    operator step (``upgrade`` never touches existing jobs). Prints one line per job; ``--dry-run`` changes nothing."""
+    operator step (``upgrade`` never touches existing jobs). Prints one line per job; ``--dry-run`` changes nothing.
+    Routines (Goals & routines) move to the same zone through ``ideas.move_routine``, one at a time; one that cannot
+    be moved is named and left alone, and the command exits 1."""
     P = paths(home)
     if not _scheduler_safe(P):
         return 2
@@ -1120,12 +1374,43 @@ def reschedule(home: Path, dry: bool) -> int:
             want = (job["schedule"], _want_tz(job, zone))
             if have != want:
                 plan.append((jid, job, have, want))
-        print(("DRY RUN RESCHEDULE" if dry else "RESCHEDULE") + (" (nothing to do)" if not plan else "")
+        half, dead, routines, left = None, None, [], []
+        try:
+            reg = ideas.load_registry(P["data"])
+            half = (reg["pending"] or {}).get("id")
+            for r in ideas.zone_moves(reg, zone):
+                state = ideas.move_state(reg, r, stored)
+                if state == "ok":
+                    routines.append(r)
+                    continue
+                left.append(f"routine {r['id']}: left alone ({state})")
+                if r["id"] == half and state != "registry_pending":
+                    dead = half
+        except ideas.IdeasError as exc:
+            left.append(f"routines: left alone ({exc.code})")
+        engine = P["scripts"] / "ruby" / "ideas.py"
+        if routines and not (engine.is_file() and sha(engine) == sha(REPO / "ruby" / "ideas.py")):
+            # routines run on the installed engine; an older one would read a moved routine as changed by hand
+            routines, left = [], [*left, "routines: left alone (installed Ruby differs from this copy; run upgrade first)"]
+        # an interrupted move first: until it is finished no other routine may change
+        routines.sort(key=lambda r: r["id"] != half)
+        print(("DRY RUN RESCHEDULE" if dry else "RESCHEDULE") + (" (nothing to do)" if not (plan or routines or left)
+                                                                 else "")
               + f" timezone {zone} ({zsrc})")
         for jid, job, have, want in plan:
             print(f"  reschedule job {job['key']} {jid}: {have[0]!r} tz {have[1]!r} -> {want[0]!r} tz {want[1]!r}")
+        for r in routines:
+            print(f"  reschedule routine {r['id']}: {r['time']} {r['days']} tz {ideas.routine_zone(r)!r} -> "
+                  f"tz {zone!r}")
+        for line in left:
+            print("  " + line)
         if dry:
             return 0
+        if dead:
+            try:                               # an interrupted move that can no longer be finished: release the others
+                ideas.move_routine(cj, P["profile"], dead, zone)
+            except ideas.IdeasError:
+                pass                           # named above
         for jid, job, have, want in plan:
             upd = {"schedule": want[0]}
             if want[1]:
@@ -1137,7 +1422,18 @@ def reschedule(home: Path, dry: bool) -> int:
             if ((got.get("schedule") or {}).get("expr"), got.get("timezone")) != want:
                 print(f"FAILED: readback {jid}")
                 return 1
-    print("RESCHEDULE OK" if not dry else "")
+    for r in routines:
+        try:
+            ideas.move_routine(cj, P["profile"], r["id"], zone)
+        except ideas.IdeasError as exc:
+            left.append(r["id"])
+            print(f"FAILED: routine {r['id']} not moved ({exc.code})")
+    if left:
+        print("RESCHEDULE INCOMPLETE: Ruby's own jobs are done; the routines named above were not moved. A routine "
+              "whose job was changed outside Ruby can be removed and set up again; otherwise run `rubyctl reschedule` "
+              "again")
+        return 1
+    print("RESCHEDULE OK")
     return 0
 
 
@@ -1158,7 +1454,7 @@ def upgrade(home: Path, dry: bool, force: bool) -> int:
     if unsafe:
         print("REFUSED (nothing was changed):\n  " + "\n  ".join(unsafe))
         return 2
-    hazards = model_plugin_hazards(P)
+    hazards = model_plugin_hazards(P) + model_plugin_hazards(P, IMSG_PLUGIN)
     if hazards:
         print("REFUSED (nothing was changed):\n  " + "\n  ".join(hazards))
         return 2
@@ -1263,6 +1559,55 @@ def _ideas_job_ids(cj, data: Path) -> list[str]:
     return [r["job_id"] for r in reg["routines"] if ideas.ownership(r, jobs)[0] == "ok"]
 
 
+class _UninstallDrift(Exception):
+    pass
+
+
+def _uninstall_identity(path: Path):
+    if _is_link(path):
+        raise _UninstallDrift
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return None
+    if stat.S_ISDIR(info.st_mode):
+        return info.st_dev, info.st_ino
+    if not stat.S_ISREG(info.st_mode):
+        raise _UninstallDrift
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
+
+
+class _UninstallSnapshot:
+    """Only the preflight bytes authorize removals. Later reads are comparisons, never new plans."""
+
+    def __init__(self, P):
+        self.paths = P
+        self.nodes = {p: _uninstall_identity(p) for p in (P["profile"], P["data"], P["manifest"])}
+        self.raw = None
+        self.manifest = None
+        if self.nodes[P["manifest"]] is not None:
+            self.raw = P["manifest"].read_bytes()
+            self.manifest = json.loads(self.raw.decode("utf-8"))
+            if not isinstance(self.manifest, dict):
+                raise _UninstallDrift
+
+    def bind_targets(self):
+        # Only walk already validated relative paths. Keep missing entries missing, too.
+        if self.manifest is not None:
+            for name in self.manifest["files"]:
+                path = self.paths["profile"]
+                for part in Path(name).relative_to(path).parts:
+                    path /= part
+                    if path not in self.nodes:
+                        self.nodes[path] = _uninstall_identity(path)
+
+    def check(self):
+        if (any(_uninstall_identity(path) != expected for path, expected in self.nodes.items())
+                or (self.raw is not None and self.paths["manifest"].read_bytes() != self.raw)
+                or tree_problems(self.paths, self.manifest)):
+            raise _UninstallDrift
+
+
 def uninstall(home: Path, dry: bool) -> int:
     P = paths(home)
     if not _scheduler_safe(P):
@@ -1271,11 +1616,12 @@ def uninstall(home: Path, dry: bool) -> int:
     try:
         # Fail closed before the Ideas lock, a job, the plugin CLI or a file is touched: nothing outside the profile's
         # own scripts / plugin dirs is ever removed, restored or pruned through a manifest entry or a link.
-        unsafe = tree_problems(P, json.loads(P["manifest"].read_text(encoding="utf-8"))
-                               if P["manifest"].exists() else None)
+        plan = _UninstallSnapshot(P)
+        unsafe = tree_problems(P, plan.manifest)
         if unsafe:
             print("REFUSED (nothing was changed):\n  " + "\n  ".join(unsafe))
             return 2
+        plan.bind_targets()
         if ideas.load_registry(P["data"]).get("pending") is not None:
             print("REFUSED: interrupted Ideas operation; reconcile before uninstall")
             return 2
@@ -1288,8 +1634,8 @@ def uninstall(home: Path, dry: bool) -> int:
         if mreg["pending"] is not None:
             print("REFUSED: interrupted mission job registration; run `rubyctl missions recover` before uninstall")
             return 2
-        if dry or not P["manifest"].exists():
-            return _uninstall(P, dry, mission_job=mreg["job_id"])
+        if dry or plan.manifest is None:
+            return _uninstall(P, dry, plan, mission_job=mreg["job_id"])
         # Windows cannot move a file another process holds open: refuse before any job or file is removed.
         busy = busy_state_files([P["data"] / n for n in state_names() if (P["data"] / n).exists()])
         if busy:
@@ -1299,6 +1645,7 @@ def uninstall(home: Path, dry: bool) -> int:
             return 2
         # Beta 5: every outstanding mission approval is revoked at Hands BEFORE anything is removed; the issuer ledger
         # is archived below, so a revocation that never reached Hands could not be retried afterwards.
+        plan.check()
         ok, line = revoke_mission_actions(P)
         print(line)
         if not ok:
@@ -1306,9 +1653,11 @@ def uninstall(home: Path, dry: bool) -> int:
                   "Make Hands' queue reachable (or HOLD Ruby) and retry.")
             return 2
         post: dict = {}
+        plan.check()
         with ideas._locked(P["data"]):        # lock order: Ideas -> native notices -> mission registry -> cron store
             # W2: the native notice job goes first, through ruby.native_jobs (its own job only), so nothing can
             # notify while Ruby's files and state are removed; a refusal leaves everything else in place.
+            plan.check()
             try:
                 _notice_call(P, "uninstall", P["data"])
             except Exception as exc:  # noqa: BLE001 — reported by code only
@@ -1316,27 +1665,65 @@ def uninstall(home: Path, dry: bool) -> int:
                       "files and state were left in place")
                 return 1
             print("native notices: notice job removed through ruby.native_jobs.uninstall")
+            import monitorctl
+            try:
+                monitorctl.disable(P)      # its LaunchAgent / timer would otherwise keep starting a removed file
+            except (monitorctl.M.MonitorError, OSError) as exc:
+                print(f"UNINSTALL INCOMPLETE: check monitor not removed ({_notice_error(exc)}); Ruby's jobs, files "
+                      "and state were left in place")
+                return 1
+            # Host relay: disconnected before anything is archived, so no handoff can be taken meanwhile;
+            # pending ones lapse and taken ones become relay:unconfirmed in the store that is archived below.
+            os.environ["RUBY_DATA"] = str(P["data"])
+            from ruby import host_relay, store
+            if host_relay.present(P["data"]):
+                rconn = store.open_existing(P["data"])
+                try:
+                    host_relay.disconnect(P["data"], now=datetime.now(timezone.utc), conn=rconn)
+                except Exception as exc:  # noqa: BLE001 — reported by code only
+                    print(f"UNINSTALL INCOMPLETE: host relay not disconnected ({_notice_error(exc)}); Ruby's jobs, "
+                          "files and state were left in place")
+                    return 1
+                finally:
+                    if rconn is not None:
+                        rconn.close()
+                print("host relay: disconnected")
             # The mission job goes first, through its own lifecycle (owned and unchanged only; a hand-edited one is
             # left in place and reported), and its entry is fenced under the registry lock, so a concurrent or later
             # `missions enable` can never register a job this uninstall would leave behind. The registry is
             # archived with the rest of Ruby's state below.
-            res = mission_jobs.retire(P["profile"], cj=cron_api(P["profile"]))
+            cj = cron_api(P["profile"])
+            plan.check()
+            # retire() deliberately unlinks the packaged entry under its own
+            # lock. Predict this one transition; never adopt a fresh file list.
+            entry = P["profile"] / "scripts" / mission_jobs.ENTRY
+            removes_entry = entry in plan.nodes and mission_jobs.entry_installed(P["profile"])
+            res = mission_jobs.retire(P["profile"], cj=cj)
             if not res.get("fenced"):
                 print(f"UNINSTALL INCOMPLETE: mission job not removed ({res['code']}); nothing else was changed")
                 return 1
+            if removes_entry:
+                plan.nodes[entry] = None
+            plan.check()
             if mreg["job_id"] is not None or res.get("changed") or res.get("code") == "job_drift":
                 print(f"mission job {mreg['job_id'] or res.get('job_id') or '-'}: " +
                       ("removed" if res["ok"] else "changed by hand, left in place (review it separately)"))
-            rc = _uninstall(P, dry, post)
+            rc = _uninstall(P, dry, plan, post)
         return _finish_deferred(post, ideas.LOCK) if rc == 0 and post.get("ideas_dir") else rc
+    except _UninstallDrift:
+        print("REFUSED: unsafe or changed uninstall manifest or target tree; inspect before retrying")
+        return 2
     except (ideas.IdeasError, OSError, AttributeError, RuntimeError, ValueError):
         print("UNINSTALL INCOMPLETE: cannot verify scheduler or archive; reconcile before retrying")
         return 1
 
 
-def _uninstall(P: dict, dry: bool, post: dict | None = None, mission_job: str | None = None) -> int:
+def _uninstall(P: dict, dry: bool, plan: _UninstallSnapshot, post: dict | None = None,
+               mission_job: str | None = None) -> int:
     from ruby import ideas
-    if not P["manifest"].exists():
+    plan.check()
+    m = plan.manifest
+    if m is None:
         if (P["data"] / ideas.DIRNAME).exists():
             print("REFUSED: unarchived Ideas state without a manifest; reconcile before reinstall")
             return 2
@@ -1352,6 +1739,7 @@ def _uninstall(P: dict, dry: bool, post: dict | None = None, mission_job: str | 
             return 0
         failed = []
         for name in stale:
+            plan.check()
             ok, detail = disable_plugin(P, name)
             print(f"no manifest; plugin {name}: {detail}")
             if not ok:
@@ -1362,7 +1750,6 @@ def _uninstall(P: dict, dry: bool, post: dict | None = None, mission_job: str | 
         print(f"UNINSTALL OK: stale {', '.join(stale)} entr{'ies' if len(stale) > 1 else 'y'} disabled; "
               "nothing else was installed")
         return 0
-    m = json.loads(P["manifest"].read_text(encoding="utf-8"))
     state = [P["data"] / n for n in state_names() if (P["data"] / n).exists()]
     if dry:
         print("DRY RUN\n  remove jobs " + ", ".join(m["jobs"].values())
@@ -1370,6 +1757,7 @@ def _uninstall(P: dict, dry: bool, post: dict | None = None, mission_job: str | 
               + "\n  revoke every outstanding mission approval at Hands first (refused if not confirmed)"
               + "\n  remove the native notice job through ruby.native_jobs.uninstall (its own job only) before "
                 "anything else"
+              + "\n  turn off the check monitor and remove its LaunchAgent or systemd timer, if you enabled it"
               + (f"\n  remove optional mission job {mission_job} (owned and unchanged only)" if mission_job else "")
               + "\n  fence the mission entry (no later `missions enable` can register a job)"
               + f"\n  disable plugin {PLUGIN} (hermes plugins disable, before its files are removed)"
@@ -1397,11 +1785,13 @@ def _uninstall(P: dict, dry: bool, post: dict | None = None, mission_job: str | 
             # Don't remove via a manifest alias, or strand a foreign job with an outbound failure route.
             if jid in targets or job.get("deliver") != "local" or job.get("failure_deliver") not in (None, "local"):
                 raise ideas.IdeasError("job_drift")
+        plan.check()
         archive.mkdir(mode=0o700, parents=True)
         for jid in targets:
             if jid not in stored:
                 continue  # never let remove_job fall back to a similarly named job
             current = ideas.snapshot(P["profile"])
+            plan.check()
             if ideas._canon(current.get(jid)) != ideas._canon(stored[jid]) or not cj.remove_job(jid):
                 raise ideas.IdeasError("job_drift")
         if set(ideas.snapshot(P["profile"])) != set(stored) - targets:
@@ -1409,9 +1799,11 @@ def _uninstall(P: dict, dry: bool, post: dict | None = None, mission_job: str | 
     # Disable first: the supported CLI resolves the plugin from its files, so they must still exist.
     disabled = {}
     for name in PLUGINS:
+        plan.check()
         disabled[name], detail = disable_plugin(P, name)
         if name == PLUGIN or detail != "already not enabled":
             print(f"plugin {name}: {detail}")
+    plan.check()
     for f, h in m["files"].items():
         p = Path(f)
         if not p.exists():
@@ -1761,11 +2153,12 @@ def admin_report(profile: Path) -> str:
 
 
 def budgets_report(data: Path, now=None) -> str:
-    """S6 budgets for ``status``: questions today vs 1/day, profile asks today vs 6/day and 2/target, in flight.
-    Read-only: never creates or migrates the store."""
+    """S6 budgets for ``status``: questions today vs the daily limit of the Controls level in force
+    (``questions.daily_max``: 1 at Quiet and Balanced, 2 at Active, 3 at Close and Max; 1 without valid settings),
+    profile asks today vs 6/day and 2/target, in flight. Read-only: never creates or migrates the store."""
     from datetime import timezone
 
-    from ruby import asks, questions
+    from ruby import asks, controls, questions
     from ruby import store as st
 
     if not (data / "ruby.db").exists():
@@ -1783,9 +2176,12 @@ def budgets_report(data: Path, now=None) -> str:
         q = questions.questions_asked_today(conn, now)
     finally:
         conn.close()
-    per = ", ".join(f"{t} {b['by_target'][t]}/{b['per_target_max']}" for t in asks.TARGETS)
+    eff = controls.effective(data, now)   # read-only, never raises
+    qmax = questions.daily_max(eff.level if eff.source_state == "ok" and not eff.fail_closed else None)
+    per = ", ".join(f"{t} {b['by_target'][t]}/{b['per_target_max']}"
+                    for t in asks.scanner.effective_profiles((acfg or {}).get(asks.scanner.PROFILE_NAMES_KEY)))
     state = "off (no asks.json)" if acfg is None else ("enabled" if acfg["enabled"] else "disabled")
-    return (f"budgets: questions {q}/{questions.DAILY_MAX} today; asks {b['used']}/{b['max']} today ({per}); "
+    return (f"budgets: questions {q}/{qmax} today; asks {b['used']}/{b['max']} today ({per}); "
             f"in flight {b['in_flight']}; asks {state}")
 
 
@@ -2180,6 +2576,30 @@ def dayplan_cmd(data: Path, rest: list[str], by: str | None, day: str | None) ->
         print(f"dayplan mode {block['mode']} set by {block['mode_set_by']} at {block['mode_set_at']} "
               f"({data / 'config.json'})")
         return 0
+    if verb == "titles":
+        from ruby import paths as rpaths
+        keys = {"calendar": "calendar_titles", "messages": "work_message_titles"}
+        if len(rest) != 1 and (len(rest) != 3 or rest[1] not in keys):
+            print("usage: rubyctl.py dayplan titles [messages protected|private | calendar standard|protected]")
+            return 2
+        try:
+            raw = rpaths._read_config(data)
+            settings = driver.parse_config(raw.get("dayplan"))
+            if len(rest) == 3:
+                key = keys[rest[1]]
+                block = dict(raw.get("dayplan") or {})
+                block[key] = rest[2]
+                settings = driver.parse_config(block)
+                raw["dayplan"] = block
+                data.mkdir(mode=0o700, parents=True, exist_ok=True)
+                rpaths._write_config(data, raw)
+                rpaths._history(data, {"at": now.isoformat(timespec="seconds"), "via": "rubyctl",
+                                       "by": by or getpass.getuser(), key: settings[key]})
+        except (OSError, driver.ConfigError, rpaths.ConfigError) as exc:
+            print(f"Could not complete title settings operation: {exc}")
+            return 2
+        print(f"messages={settings['work_message_titles']} calendar={settings['calendar_titles']}")
+        return 0
     if verb == "set-calendar" and len(rest) == 2:
         try:
             block = driver.set_calendar(data, rest[1], by=by or getpass.getuser(), now=now)
@@ -2189,10 +2609,114 @@ def dayplan_cmd(data: Path, rest: list[str], by: str | None, day: str | None) ->
         print(f"dayplan calendar_id set ({len(block['calendar_id'])} chars) by {block['calendar_set_by']} at "
               f"{block['calendar_set_at']} ({data / 'config.json'})")
         return 0
-    print(f"usage: rubyctl.py dayplan [status | show [--date YYYY-MM-DD] | set-mode {'|'.join(driver.MODES)} "
-          f"[--by NAME] | set-calendar <id>@group.calendar.google.com [--by NAME]]  "
+    if verb == "pick":
+        return dayplan_pick(data, rest[1:], now)
+    print(f"usage: rubyctl.py dayplan [status | titles | show [--date YYYY-MM-DD] | set-mode {'|'.join(driver.MODES)} "
+          f"[--by NAME] | set-calendar <id>@group.calendar.google.com [--by NAME] | pick [REF ... | none]]  "
           f"({'/'.join(driver.REFUSED_MODES)} are not available)")
     return 2
+
+
+def dayplan_pick(data: Path, refs: list[str], now) -> int:
+    """#37 ``dayplan pick``: without refs, list the undated tasks Ruby can plan today (from the last check's read of
+    your task list; nothing is read now) and today's picks; with refs, today's picks become exactly those
+    (``none`` clears them). A pick lasts until the end of the day."""
+    from ruby import store
+    from ruby.dayplan import tasklist
+    from ruby.schedule import to_local
+
+    local = to_local(now).date().isoformat()
+    conn = store.open_existing(data)
+    if conn is None:
+        print("no Ruby store yet: nothing to pick (Ruby lists your undated tasks after its next check)")
+        return 0 if not refs else 2
+    try:
+        if refs:
+            try:
+                got = tasklist.pick(conn, [] if refs == ["none"] else refs, local_date=local, now=now)
+                conn.commit()
+            except tasklist.PickError as exc:
+                print(f"REFUSED: {exc}; nothing was changed")
+                return 2
+            print(f"today's picks ({local}): {len(got)}")
+            return 0
+        rows = tasklist.choices(conn)
+    finally:
+        conn.close()
+    if not rows:
+        print("no undated tasks to pick (dated tasks are planned without a pick)")
+        return 0
+    for r in rows:
+        mark = "[x]" if r["picked_on"] == local else "[ ]"
+        print(f"{mark} {r['ref']}  {r['title']}" + (f"  ({r['lane']})" if r["lane"] != "personal" else ""))
+    print("pick with: rubyctl.py dayplan pick REF [REF ...]   (none clears today's picks)")
+    return 0
+
+
+def lookups_cmd(data: Path, rest: list[str], by: str | None) -> int:
+    """#37 ``lookups [status | on | off]``: web lookups' own switch. Lookups need the ruby-prep profile and a level
+    with suggestions (Active, Close, Max); they do not need Todoist or ruby-hands."""
+    import getpass
+    from datetime import timezone
+
+    from ruby.prep import collect as prep_collect
+    verb = rest[0] if rest else "status"
+    if verb == "status" and len(rest) <= 1:
+        choice = prep_collect.lookups_choice(data)
+        print("web lookups: " + {True: "on", False: "off", None: "not chosen (follows day suggestions, as before)"}[choice])
+        return 0
+    if verb in ("on", "off") and len(rest) == 1:
+        try:
+            block = prep_collect.set_lookups(data, verb == "on", by=by or getpass.getuser(),
+                                             now=datetime.now(timezone.utc).astimezone())
+        except (OSError, ValueError) as exc:
+            print(f"REFUSED: {exc}")
+            return 2
+        print(f"web lookups {verb} set by {block['set_by']} at {block['set_at']} ({data / 'config.json'})")
+        return 0
+    print("usage: rubyctl.py lookups [status | on | off] [--by NAME]")
+    return 2
+
+
+def suggestions_cmd(data: Path, rest: list[str], by: str | None) -> int:
+    """#37 ``suggestions [status | on | off]``: day suggestions for a task list other than Todoist (Apple Reminders,
+    TickTick, any connected list with due dates). Ruby only names a day; it changes nothing in that list. Todoist's
+    suggestions keep their own rule (Todoist changes at ask)."""
+    import getpass
+    from datetime import timezone
+
+    from ruby import task_changes
+    verb = rest[0] if rest else "status"
+    if verb == "status" and len(rest) <= 1:
+        print(f"day suggestions for other task lists: {'on' if task_changes.suggestions_on(data) else 'off'}")
+        return 0
+    if verb in ("on", "off") and len(rest) == 1:
+        try:
+            block = task_changes.set_suggestions(data, verb == "on", by=by or getpass.getuser(),
+                                                 now=datetime.now(timezone.utc).astimezone())
+        except (OSError, ValueError) as exc:
+            print(f"REFUSED: {exc}")
+            return 2
+        print(f"day suggestions for other task lists {verb} set by {block['set_by']} at {block['set_at']}")
+        return 0
+    print("usage: rubyctl.py suggestions [status | on | off] [--by NAME]")
+    return 2
+
+
+def hands_reminders_cmd(data: Path, on: bool, by: str | None) -> int:
+    """#37: Ruby's own switch for Apple Reminders day changes, written after Hands accepted its own."""
+    import getpass
+    from datetime import timezone
+
+    from ruby import task_changes
+    try:
+        task_changes.set_permitted(data, "reminders", on, by=by or getpass.getuser(),
+                                   now=datetime.now(timezone.utc).astimezone())
+    except (OSError, ValueError) as exc:
+        print(f"REFUSED: Ruby's side was not changed ({exc})")
+        return 2
+    print(f"Ruby asks for Apple Reminders day changes: {'on' if on else 'off'}")
+    return 0
 
 
 def digest_cmd(data: Path) -> int:
@@ -2234,6 +2758,9 @@ def dream_cmd(data: Path, rest: list[str], dry: bool, as_json: bool) -> int:
               f"{', '.join(p['external_pending']) or 'none'}")
         print(f"  gpu lease {'HELD' if p['gpu_lease_held'] else 'free'}; router "
               f"{'configured' if p['router_configured'] else 'not configured (model stage skipped)'}")
+        if p["hermes_permission"]:
+            print("  model: the model picked in Hermes, by your dream permission; overnight content may leave this "
+                  "computer")
         print("  nothing is sent overnight; nothing was written")
         return 0
     if rest != ["status"]:
@@ -2431,6 +2958,32 @@ def _redirected_home(home: Path) -> str | None:
     return "REFUSED: redirected Hermes home" + detail
 
 
+# What a redirected --hermes-home means for each command (the whole table: tests/test_redirected_home_table.py).
+# "refuse": never runs through one. "exempt": always runs (a stop must always work). "own": the command's own option
+# parser refuses. A tuple: the read-only forms (the first word after the command; None = no word) of a command whose
+# other forms change Ruby's state. A form that is not listed counts as state-changing.
+HOME_POLICY = {
+    "install": "refuse", "upgrade": "refuse", "reschedule": "refuse", "uninstall": "refuse", "status": "refuse",
+    "verify": "refuse", "hands": "refuse", "missions": "refuse", "patterns": "refuse", "digest": "refuse",
+    "bench-export": "refuse",
+    "hold": "exempt", "unhold": "exempt",
+    "goals": "own", "notes": "own", "notices": "own", "channels": "own", "monitor": "own", "calendar": "own", "relay": "own", "practice": "own", "context": "own", "providers": "own", "imessage": "own",
+    "apple": "own",
+    "facts": ("list", "show"), "mode": (None,), "level": (None,), "rhythm": (None, "status"),
+    "dayplan": (None, "status", "show", "titles"), "firewall": ("status",), "dream": ("status", "run"),
+    "lookups": (None, "status"), "suggestions": (None, "status"),
+    "questions": ("list",), "asks": ("list",), "intake": ("list", "status"), "deferrals": (None,), "bench": (None,),
+}
+
+
+def _reads_only(cmd: str, rest: list[str]) -> bool:
+    """True when ``cmd rest`` is one of the read-only forms in ``HOME_POLICY`` (never creates, migrates or writes)."""
+    forms = HOME_POLICY.get(cmd)
+    if not isinstance(forms, tuple) or (rest[0] if rest else None) not in forms:
+        return False
+    return not (cmd == "dayplan" and rest[0:1] == ["titles"] and len(rest) > 1)   # ``titles <kind> <value>`` writes
+
+
 PERMIT_OPTS = ("label", "model", "scope", "daily_requests", "daily_tokens", "daily_cost_usd", "reserve_usd", "confirm_permission",
                "switch_router")
 
@@ -2468,7 +3021,8 @@ def _failing_host():
 def providers_cmd(data: Path, argv: list[str], *, host=None) -> int:
     """``providers [status] | select <role> <key> [--confirm-cloud CODE] | change <role> <key> [...] |
     disconnect <role>|all | resume-collector <todoist|reminders> | permit model <key> --label L --model M --scope S [...] [--confirm-permission CODE]
-    [--switch-router] | revoke model | rollback router`` over ``<data>/providers.json`` (:mod:`ruby.provider_setup`).
+    [--switch-router] | permit dream <key> --label L --model M [...] [--confirm-permission CODE] | revoke model|dream |
+    rollback router`` over ``<data>/providers.json`` (:mod:`ruby.provider_setup`).
     Roles: tasks, model, messages. ``host`` is a zero-argument callable returning what the trusted Hermes host supplies
     (the ``set_provider_host`` document, or a ``provider_choices.discover`` inventory); ``None`` reports the
     actionable unavailable state. ``permit`` without ``--confirm-permission`` is the preview and writes nothing.
@@ -2484,7 +3038,9 @@ def providers_cmd(data: Path, argv: list[str], *, host=None) -> int:
                          "is never sent and does not choose an account: Hermes uses the credentials it already has for "
                          "the provider. --auth-profile is the old spelling of this option")
     ap.add_argument("--model", help="permit: the exact model id")
-    ap.add_argument("--scope", action="append", choices=list(hm.SCOPES), help="permit: judge and/or dream")
+    ap.add_argument("--scope", action="append", choices=list(hm.SCOPES), help="permit model: judge (check-ins). "
+                    "dream is still accepted but does not let the overnight dream use the model: that needs its own "
+                    "`permit dream`")
     ap.add_argument("--daily-requests", type=int, help="permit: requests per UTC day")
     ap.add_argument("--daily-tokens", type=int, help="permit: model tokens per UTC day")
     ap.add_argument("--daily-cost-usd", type=float, default=0.0, help="permit (cloud): USD per UTC day")
@@ -2497,16 +3053,20 @@ def providers_cmd(data: Path, argv: list[str], *, host=None) -> int:
     a = ap.parse_args(argv)
     want = {"status": 0, "preview": 0, "select": 2, "change": 2, "disconnect": 1, "resume-collector": 1, "permit": 2, "revoke": 1,
             "rollback": 1}[a.verb]
-    fixed = {"permit": ["model"], "revoke": ["model"], "rollback": ["router"]}.get(a.verb)
+    fixed = {"permit": ("model", "dream"), "revoke": ("model", "dream"), "rollback": ("router",)}.get(a.verb)
+    dream = a.args[:1] == ["dream"]   # permit / revoke dream: the overnight dream's own permission
     used = [o for o in PERMIT_OPTS if getattr(a, o) not in (None, False, 0.0)]
-    if len(a.args) != want or (fixed and a.args[:1] != fixed) or (a.confirm is not None and a.verb not in (
+    if len(a.args) != want or (fixed and a.args[0] not in fixed) or (a.confirm is not None and a.verb not in (
             "select", "change")) or (used and a.verb != "permit") or (a.verb == "permit" and not (
-            a.label and a.model and a.scope and a.daily_requests is not None and a.daily_tokens is not None)):
+            a.label and a.model and bool(a.scope) != dream and not (dream and a.switch_router)
+            and a.daily_requests is not None and a.daily_tokens is not None)):
         ap.error(f"usage: providers {a.verb}" + {
             "select": " <role> <key>", "change": " <role> <key>", "disconnect": " <role>|all", "resume-collector": " <todoist|reminders>",
             "permit": " model <key> --label L --model M --scope judge [--scope dream] --daily-requests N "
-                      "--daily-tokens N [--daily-cost-usd C --reserve-usd R] [--confirm-permission CODE] [--switch-router]",
-            "revoke": " model", "rollback": " router"}.get(a.verb, ""))
+                      "--daily-tokens N [--daily-cost-usd C --reserve-usd R] [--confirm-permission CODE] [--switch-router]"
+                      " | permit dream <key> --label L --model M --daily-requests N --daily-tokens N "
+                      "--daily-cost-usd C --reserve-usd R [--confirm-permission CODE]",
+            "revoke": " model|dream", "rollback": " router"}.get(a.verb, ""))
 
     def out(doc: dict, rc: int) -> int:
         if a.json:
@@ -2524,6 +3084,9 @@ def providers_cmd(data: Path, argv: list[str], *, host=None) -> int:
                 print(f"          {row['remedy']}")
         if doc.get("model_permission"):
             print(f"model permission: {doc['model_permission']}")
+        if doc.get("dream_permission"):
+            print(f"dream permission: {doc['dream_permission']} (overnight content may leave this computer; "
+                  "`providers revoke dream` ends it)")
         if "router" in doc and isinstance(doc["router"], dict) and "client" in doc["router"]:
             r = doc["router"]
             print(f"router.json: {r['client'] or 'none'}" + ("; `providers rollback router` restores the earlier one"
@@ -2533,6 +3096,8 @@ def providers_cmd(data: Path, argv: list[str], *, host=None) -> int:
             print("Model permission preview (nothing has been granted or written):")
             print(p["disclosure"])
             print(p["router"]["text"])
+            if p.get("note"):
+                print(p["note"])
             print(f"To grant exactly this, repeat the command with --confirm-permission {p['confirm_permission']}"
                   + (" --switch-router" if p["router"]["action"] == "switch" else "") + ".")
         for k in ("result", "error"):
@@ -2556,6 +3121,9 @@ def providers_cmd(data: Path, argv: list[str], *, host=None) -> int:
             inventory, profile = view()
         except ps.SetupError as exc:   # the change itself needed no host: report it, rows unverified
             inventory, profile, doc = None, None, {**doc, "host": exc.code}
+        overnight = ps.dream_permission_state(data, inventory, profile)
+        if overnight is not None:
+            doc = {**doc, "dream_permission": overnight}
         return out({**doc, "rows": ps.inspect(data, inventory),
                     "model_permission": ps.permission_state(data, inventory, profile),
                     "router": ps.router_client(data)}, 0)
@@ -2573,6 +3141,8 @@ def providers_cmd(data: Path, argv: list[str], *, host=None) -> int:
                                   "--daily-cost-usd and --reserve-usd; a local route has no cost)",
             "permission_mismatch": "the route, disclosure, router.json or profile changed since that code was shown, "
                                    "or the code is wrong; nothing was granted. Preview again",
+            "permit_model_first": "the overnight dream uses only the route, label and model the check-ins use; run "
+                                  "`providers permit model` for exactly these first",
             "router_switch_required": "router.json names another client; repeat with --switch-router to replace it "
                                       "(rollback: providers rollback router)",
             "switch_not_applicable": "router.json is not being replaced; drop --switch-router",
@@ -2593,6 +3163,8 @@ def providers_cmd(data: Path, argv: list[str], *, host=None) -> int:
             res = ps.disconnect(data, a.args[0])
             withdrawn = ps.revoke_model_permission(data) if a.args[0] in ("model", "all") else "none"
             return report({**res, "withdrawn": withdrawn})
+        if a.verb == "revoke" and dream:
+            return report({"result": "revoked", "withdrawn": ps.revoke_dream_permission(data)})
         if a.verb == "revoke":
             return report({"result": "revoked", "withdrawn": ps.revoke_model_permission(data)})
         if a.verb == "rollback":
@@ -2607,6 +3179,13 @@ def providers_cmd(data: Path, argv: list[str], *, host=None) -> int:
                 limits = hm.Limits(a.daily_requests, a.daily_tokens, a.daily_cost_usd, a.reserve_usd)
             except (TypeError, ValueError):
                 raise ps.SetupError("invalid_permission") from None
+            if dream:
+                terms = dict(account=a.label, model=a.model, limits=limits)
+                if a.confirm_permission is None:
+                    return out({"preview": ps.permit_dream_preview(data, inventory, profile, a.args[1], **terms)}, 0)
+                res = ps.permit_dream(data, inventory, profile, a.args[1], **terms, confirm=a.confirm_permission,
+                                      now=datetime.now().astimezone())
+                return report({"result": res["result"], "router_action": res["router"]})
             terms = dict(account=a.label, model=a.model, scopes=a.scope, limits=limits)
             if a.confirm_permission is None:
                 return out({"preview": ps.permit_preview(data, inventory, profile, a.args[1], **terms)}, 0)
@@ -2626,14 +3205,17 @@ def providers_cmd(data: Path, argv: list[str], *, host=None) -> int:
 _NOTICE_ERROR = re.compile(r"[a-z][a-z0-9_]{0,63}")
 _NOTICE_PLATFORM = re.compile(r"[a-z][a-z0-9_]{0,31}")
 _NOTICE_OPAQUE = re.compile(r"[A-Za-z0-9_-]{8,128}")
-_NOTICE_OPS = {"status": {"op"}, "select": {"op", "platform", "code"}, "disconnect": {"op", "revision"}}
+_NOTICE_OPS = {"status": {"op"}, "select": {"op", "platform", "code"}, "disconnect": {"op", "revision"},
+               "resume": {"op", "revision"}}
 NOTICE_STATE_TEXT = {
     "off": "not set up; Ruby's usual messaging is unchanged",
     "active": "the notice job is pinned to the selected platform's home channel",
+    "paused": "the notice job is paused in Hermes, so nothing is sent; once Ruby's other jobs run, select the platform "
+              "again to start it",
     "changed": "that home channel changed in Hermes since you chose it; nothing is sent until you select again",
     "unavailable": "that platform is not offered by this Hermes profile now; nothing is sent",
     "invalid": "the native notice settings cannot be read; nothing is sent",
-    "held": "disconnected; Ruby's other messages stay held (never back to the usual path on their own)"}
+    "held": "off, and Ruby's usual messages are held until you resume them or choose a channel"}
 
 
 def _notice_call(P: dict, op: str, *args):
@@ -2683,8 +3265,8 @@ def _notice_error(exc: BaseException) -> str:
 
 
 def _notice_request(raw: bytes) -> dict:
-    """Exactly ``{"op": "status"}``, ``{"op": "select", "platform": str, "code": str}`` or ``{"op": "disconnect",
-    "revision": str}`` (strict JSON, one object, bounded); anything else raises ``ValueError``."""
+    """Exactly ``{"op": "status"}``, ``{"op": "select", "platform": str, "code": str}`` or ``{"op": "disconnect"
+    | "resume", "revision": str}`` (strict JSON, one object, bounded); anything else raises ``ValueError``."""
     from ruby import provider_setup
     if len(raw) > NOTICE_REQUEST_MAX:
         raise ValueError("too_large")
@@ -2717,8 +3299,8 @@ def notices_api(home: Path) -> int:
     try:
         if req["op"] == "select":
             _notice_call(P, "select", P["data"], req["platform"], req["code"])
-        elif req["op"] == "disconnect":
-            _notice_call(P, "disconnect", P["data"], req["revision"])
+        elif req["op"] in ("disconnect", "resume"):
+            _notice_call(P, req["op"], P["data"], req["revision"])
         return out(_notice_call(P, "status", P["data"]), 0)
     except (Exception, SystemExit) as exc:  # noqa: BLE001 — a code only, never the module's text
         return out({"error": _notice_error(exc)}, 1)
@@ -2745,12 +3327,102 @@ def _notice_review(data: Path) -> int:
     print("Suggestions behind your notices (shown here only; reading changes nothing):")
     for line in lines:
         print(f"  {line}")
+    print("Use the tag without brackets: rubyctl notices feedback TAG helpful|not-helpful (local only)")
     return 0
 
 
+def _notice_feedback(P: dict, tag: str, choice: str) -> int:
+    from ruby import notice_feedback, paths as ruby_paths
+    try:
+        data = P["data"]
+        if data.resolve() != data or ruby_paths.db_path(data).resolve() != ruby_paths.db_path(data):
+            raise ValueError("redirected_store")
+        route = _notice_call(P, "route", data)
+        sink = io.StringIO()
+        with contextlib.redirect_stdout(sink), contextlib.redirect_stderr(sink):
+            notice_feedback.record(data, tag, choice, route=route, clock=lambda: datetime.now(timezone.utc))
+    except (Exception, SystemExit):  # Never echo private text, target information or exception messages.
+        print("REFUSED: check notices status and review; feedback requires a current, open notice without a hold")
+        return 1
+    print(f"Local feedback saved: {tag} {choice}")
+    return 0
+
+
+def apple_main(argv: list[str]) -> int:
+    """Issue #39, the built-in Apple Calendar and Reminders reader: ``apple status`` (settings and the last scheduled
+    check, read-only) and ``apple setup [calendar] [reminders] [--ask]`` (without ``--ask`` it only explains; with it,
+    macOS is asked once). Never reads an event or reminder; never writes Ruby's settings (:mod:`ruby.apple_events_setup`)."""
+    from ruby import apple_events_setup
+    ap = argparse.ArgumentParser(prog="rubyctl.py apple", allow_abbrev=False)
+    ap.add_argument("verb", choices=["status", "setup"])
+    ap.add_argument("sources", nargs="*", metavar="calendar|reminders")
+    ap.add_argument("--ask", action="store_true", help="setup: ask macOS for access now")
+    ap.add_argument("--hermes-home", default=str(default_hermes_home()))
+    a = ap.parse_args(argv)
+    if any(s not in apple_events_setup.SOURCES for s in a.sources) or (a.verb == "status" and (a.sources or a.ask)):
+        ap.error("usage: apple status | apple setup [calendar] [reminders] [--ask]")
+    home = Path(a.hermes_home).expanduser().absolute()
+    refusal = _redirected_home(home)
+    if refusal:
+        print(refusal)
+        return 2
+    if a.verb == "status":
+        doc = apple_events_setup.status(paths(home)["data"])
+    else:
+        doc = apple_events_setup.setup(a.sources, a.ask)
+    print(json.dumps(doc, indent=2, sort_keys=True, ensure_ascii=True))
+    return 0 if doc.get("result") != "unsupported" and doc.get("settings") != "invalid" else 1
+
+
+def channels_main(argv: list[str]) -> int:
+    """The same channel selection / disclosure service as Ruby Controls; JSON stays local."""
+    ap = argparse.ArgumentParser(prog="rubyctl.py channels", allow_abbrev=False)
+    ap.add_argument("verb", nargs="?", default="status", choices=["status", "select", "work-on", "work-off", "disconnect"])
+    ap.add_argument("--choice")
+    ap.add_argument("--confirmation")
+    ap.add_argument("--hermes-home", default=str(default_hermes_home()))
+    a = ap.parse_args(argv)
+    home = Path(a.hermes_home).expanduser().absolute()
+    if _redirected_home(home):
+        ap.error("requires an unredirected home")
+    if (a.verb in ("select", "work-on")) != bool(a.choice) or (a.verb == "work-on") != bool(a.confirmation):
+        ap.error("select needs --choice; work-on needs --choice and --confirmation from status")
+    profile = home / "profiles" / "ruby"
+    data = profile / "workspace"
+    if not data.is_dir():
+        print('{"ok":false,"code":"no_workspace"}')
+        return 1
+    from ruby import work_channel_setup, paths as ruby_paths
+    from ruby.hermes_channels import _quiet
+    req = {"op": a.verb.replace("-", "_")}
+    if a.choice:
+        req["choice"] = a.choice
+    if a.confirmation:
+        req["confirmation"] = a.confirmation
+    old = os.environ.get("HERMES_HOME")
+    os.environ["HERMES_HOME"] = str(profile)
+    try:
+        with _quiet():
+            if a.verb not in ("work-off", "disconnect"):
+                agent = ruby_paths.hermes_agent_dir()
+                sys.path.insert(0, str(agent))
+                ruby_paths.attach_hermes_packages(agent)
+            answer = work_channel_setup.command(data, req, now=datetime.now(timezone.utc))
+        print(json.dumps({"ok": True, **answer}, sort_keys=True))
+        return 0
+    except (Exception, SystemExit):
+        print('{"ok":false,"code":"channel:unavailable"}')
+        return 1
+    finally:
+        if old is None:
+            os.environ.pop("HERMES_HOME", None)
+        else:
+            os.environ["HERMES_HOME"] = old
+
+
 def notices_main(argv: list[str]) -> int:
-    """``notices status | select PLATFORM --confirm CODE | disconnect --revision REV | review | api`` over the ruby
-    profile of ``--hermes-home`` (never ``--data-dir``), through ``ruby.native_jobs``. Status writes nothing; no
+    """Native notice management, local review and owner feedback for the ruby profile of ``--hermes-home``
+    (never ``--data-dir``), through ``ruby.native_jobs``. Status writes nothing; no
     credential or deliver target is read or printed here."""
     if argv[:1] == ["api"]:
         rest = argv[1:]
@@ -2766,17 +3438,22 @@ def notices_main(argv: list[str]) -> int:
         return notices_api(Path(home_s).expanduser().absolute())
     from ruby import native_offers
     ap = argparse.ArgumentParser(prog="rubyctl.py notices", allow_abbrev=False)
-    ap.add_argument("verb", choices=["status", "select", "disconnect", "review", "api"])
-    ap.add_argument("platform", nargs="?", help="select: the platform key shown by `notices status`")
+    ap.add_argument("verb", choices=["status", "select", "disconnect", "resume", "review", "feedback", "api"])
+    ap.add_argument("platform", nargs="?", metavar="PLATFORM_OR_TAG", help="select: platform; feedback: review tag")
+    ap.add_argument("label", nargs="?", choices=("helpful", "not-helpful"))
     ap.add_argument("--confirm", help="select: the code shown for that platform by `notices status`")
-    ap.add_argument("--revision", help="disconnect: the revision shown by `notices status`")
+    ap.add_argument("--revision", help="disconnect / resume: the revision shown by `notices status`")
     ap.add_argument("--hermes-home", default=str(default_hermes_home()))
     a = ap.parse_args(argv)
-    if (a.verb == "select") != (a.platform is not None and a.confirm is not None) \
+    if a.verb == "feedback":
+        if not a.platform or not a.label or a.confirm is not None or a.revision is not None:
+            ap.error("usage: notices feedback TAG helpful|not-helpful")
+    elif a.label is not None or (a.verb == "select") != (a.platform is not None and a.confirm is not None) \
             or (a.verb != "select" and (a.platform is not None or a.confirm is not None)) \
-            or (a.verb == "disconnect") != (a.revision is not None):
+            or (a.verb in ("disconnect", "resume")) != (a.revision is not None):
         ap.error({"select": "usage: notices select PLATFORM --confirm CODE",
-                  "disconnect": "usage: notices disconnect --revision REV"}.get(a.verb, f"usage: notices {a.verb}"))
+                  "disconnect": "usage: notices disconnect --revision REV",
+                  "resume": "usage: notices resume --revision REV"}.get(a.verb, f"usage: notices {a.verb}"))
     home = Path(a.hermes_home).expanduser().absolute()
     refusal = _redirected_home(home)
     if refusal:
@@ -2788,11 +3465,13 @@ def notices_main(argv: list[str]) -> int:
         return 2
     if a.verb == "review":
         return _notice_review(P["data"])
+    if a.verb == "feedback":
+        return _notice_feedback(P, a.platform, a.label)
     try:
         if a.verb == "select":
             _notice_call(P, "select", P["data"], a.platform, a.confirm)
-        elif a.verb == "disconnect":
-            _notice_call(P, "disconnect", P["data"], a.revision)
+        elif a.verb in ("disconnect", "resume"):
+            _notice_call(P, a.verb, P["data"], a.revision)
         st = _notice_call(P, "status", P["data"])
     except (Exception, SystemExit) as exc:  # noqa: BLE001
         print(f"error: {_notice_error(exc)} (see `rubyctl notices status`; use the code or revision it shows now)")
@@ -2803,19 +3482,127 @@ def notices_main(argv: list[str]) -> int:
         print(f"option {o['platform']} home channel: rubyctl notices select {o['platform']} --confirm {o['code']}")
     if not st["options"]:
         print("options: none (Ruby offers only a platform whose single home channel Hermes resolves exactly)")
-    if st["state"] != "off":
+    if st["state"] == "held":
+        print(f"resume: rubyctl notices resume --revision {st['revision']}")
+    elif st["state"] != "off":
         print(f"disconnect: rubyctl notices disconnect --revision {st['revision']}")
     print(f"What a notice is: for a personal (non-work) suggestion, the chosen home channel gets only the fixed alert "
           f"\"{native_offers.NOTICE}\" Read the suggestion here with `rubyctl notices review`. Replies or reactions "
           "to the alert do nothing, and nothing is approved from it. It replaces Ruby's usual message delivery for "
-          "this profile; after a disconnect Ruby's messages stay held.")
+          "this profile; after a disconnect Ruby's messages stay held until `notices resume`.")
     return 0
 
 
-def goals_cmd(argv: list[str]) -> int:
+GUIDANCE_SAYS = {
+    ("goals", "on"): "Goals are on: you can add and change goals in Ruby Controls or with `rubyctl.py goals`.",
+    ("goals", "off"): "Goals are off: saved goals are kept and can be read, but not added or changed.",
+    ("notes", "on"): "Notes are on: Ruby's check-ins and daily messages use \"What Ruby should bring up\".",
+    ("notes", "off"): "Notes are off: Ruby's check-ins and daily messages do not use \"What Ruby should bring up\". The text is kept.",
+}
+
+
+def _guidance_cmd(data: Path, kind: str, verb: str, as_json: bool) -> int:
+    """``goals on|off`` and ``notes status|on|off``: one switch file, nothing else (``goals on`` also creates the
+    empty store of an installed Ruby that has not run a check yet)."""
+    import sqlite3
+    from ruby import controls, store
+    code = None
+    if not (data / "manifest.json").is_file():
+        code = "not_installed"
+    elif verb != "status":
+        try:
+            store._private(data)
+            if (kind, verb) == ("goals", "on"):
+                _open_guidance_store(data)
+            if _guidance_mode(data, kind) != verb:
+                _set_guidance(data, kind, verb)
+        except controls.ControlsError as exc:
+            code = exc.code
+        except (OSError, sqlite3.Error):
+            code = "write_failed"
+    mode = _guidance_mode(data, kind) if code is None else None
+    if code is None and mode == "invalid":
+        code = f"{GUIDANCE[kind]}_config"
+    if as_json:
+        print(json.dumps({"ok": True, "switch": mode} if code is None else {"ok": False, "code": code}, sort_keys=True))
+    else:
+        print(GUIDANCE_SAYS[kind, mode] if code is None else f"REFUSED: {code}")
+    return 0 if code is None else 2
+
+
+GOAL_HELP_SAYS = {
+    "check": "when you type or rename a goal in Ruby Controls, Ruby reads it once and may suggest a clearer wording "
+             "or ask up to two questions. When the model is busy this can take up to a minute, and the goal is then "
+             "saved as you typed it",
+    "fact": "on the overnight run, at most one plain fact about a goal (arithmetic on your own numbers and dates), "
+            "shown in Ruby Controls under Overnight ideas. Ruby checks the sum, not the words in front of it, so read "
+            "the working in the brackets",
+    "offers": "on the overnight run, Ruby may offer one piece of legwork for a goal, shown in Ruby Controls; on your "
+              "yes she writes a brief for you to paste into your main assistant, and starts nothing herself. The brief "
+              "holds the goal's title, the task, the column names and the box labels in Ruby's words (which can repeat "
+              "details you wrote under that goal), what you typed and a folder path that usually includes your computer "
+              "user name, so pasting it into an assistant that uses a cloud model sends all of that there",
+}
+# Said whenever fact or offers is turned on, and by ``goals help`` alone: the switch is not all it takes.
+GOAL_HELP_STAGE = ("fact and offers also need the overnight stage line in dream.json: one goal-help entry in "
+                   "external_stages, with your own full paths. If there is none yet, copy it from "
+                   "core/config/dream.example.json (docs/USER-GUIDE.md, \"Offers of legwork\"). Without that line "
+                   "nothing is worked out and nothing is shown.")
+GOAL_HELP_MORE = (
+    "Turn one on or off: rubyctl.py goals help check|fact|offers on|off. All three are off until you turn them on.",
+    GOAL_HELP_STAGE,
+    "Goal help needs a local model route (router.json). On a Hermes model route every request is refused, so nothing "
+    "is ever shown.",
+    "Going back to an older Ruby: remove the goal-help line from dream.json first. The older Ruby has no "
+    "ruby_goal_fact.py, and the missing script would mark each night partial.",
+)
+
+
+def _goal_help_cmd(data: Path, args: list[str], as_json: bool) -> int:
+    """``goals help [status]`` and ``goals help check|fact|offers on|off``: the one settings file
+    ``controls/goal_help.json`` (``ruby.goal_help``), nothing else. Absent or invalid = all off."""
+    from ruby import controls, goal_help, store
+    usage = "usage: rubyctl.py goals help [status] | check|fact|offers on|off [--json] [--data-dir DIR]"
+    setting = len(args) == 2 and args[0] in goal_help.KEYS and args[1] in goal_help.MODES
+    if not setting and args not in ([], ["status"]):
+        print(usage)
+        return 2
+    code = None
+    if not (data / "manifest.json").is_file():
+        code = "not_installed"
+    elif setting:
+        try:
+            store._private(data)
+            goal_help.save(data, args[0], args[1] == "on")
+        except controls.ControlsError as exc:
+            code = exc.code
+        except OSError:
+            code = "write_failed"
+    if code is not None:
+        print(json.dumps({"ok": False, "code": code}, sort_keys=True) if as_json else f"REFUSED: {code}")
+        return 2
+    state = goal_help.load(data)
+    if as_json:
+        print(json.dumps({"ok": True, "goal_help": state}, sort_keys=True))
+        return 0
+    print("Goal help: " + ", ".join(f"{k} {'on' if state[k] else 'off'}" for k in goal_help.KEYS))
+    if setting:
+        print(f"{args[0]} is {args[1]}: {GOAL_HELP_SAYS[args[0]]}." if args[1] == "on"
+              else f"{args[0]} is off.")
+        if args[1] == "on" and args[0] in ("fact", "offers"):
+            print(GOAL_HELP_STAGE)
+    else:   # ``goals help`` alone explains all three switches
+        for k in goal_help.KEYS:
+            print(f"  {k} ({'on' if state[k] else 'off'}): {GOAL_HELP_SAYS[k]}.")
+        print("\n".join(GOAL_HELP_MORE))
+    return 0
+
+
+def goals_cmd(argv: list[str], kind: str = "goals") -> int:
     """Goals Slice 1 for the operator: the same verbs as ``ruby_goals.py`` (actor ``controls``: the human, so every
     write is ``told``) plus ``import [--apply]`` of P0 goal folders (dry run by default). Never creates or migrates the
-    store; writes need ``controls/goals.json`` on. Human lines, or ``--json`` for the document."""
+    store; writes need ``controls/goals.json`` on. Human lines, or ``--json`` for the document. ``on`` / ``off`` set
+    that switch; ``kind="notes"`` is the ``notes`` command (only the switch of the notes page)."""
     import ruby_goals
 
     rest, opts, i = [], {"--data-dir": None, "--hermes-home": None}, 0
@@ -2839,6 +3626,13 @@ def goals_cmd(argv: list[str]) -> int:
         return 2
     home = home.resolve()
     data = Path(opts["--data-dir"]).expanduser() if opts["--data-dir"] else paths(home)["data"]
+    if len(rest) == 1 and rest[0] in (("on", "off") if kind == "goals" else ("status", "on", "off")):
+        return _guidance_cmd(data, kind, rest[0], as_json)
+    if kind == "goals" and rest[:1] == ["help"]:   # goal help: its own switch file; no goal verb is named "help"
+        return _goal_help_cmd(data, rest[1:], as_json)
+    if kind == "notes":
+        print("usage: rubyctl.py notes status|on|off [--json] [--data-dir DIR]")
+        return 2
     doc, _rc = ruby_goals.run_safe(rest, actor="controls", data=data)
     if as_json:
         print(json.dumps(doc, sort_keys=True))
@@ -2847,29 +3641,680 @@ def goals_cmd(argv: list[str]) -> int:
         print("\n".join(lines) if lines else "no goals")
     elif doc.get("code") == "usage":
         print("usage: rubyctl.py goals list|show|create|update|progress|note|milestone-add|milestone-done|complete|"
-              "delete|import [options] [--json] [--data-dir DIR]   (options: see ruby_goals.py)")
+              "delete|import|on|off [options] [--json] [--data-dir DIR]   (options: see ruby_goals.py)")
     else:
         print(f"REFUSED: {doc['code']}")
     return 0 if doc.get("ok") else 2
 
 
+def practice_main(argv: list[str]) -> int:
+    """No data-dir, shell, or provider options. HERMES_HOME must name the ruby profile."""
+    from ruby import watch_controls
+    ap = argparse.ArgumentParser(prog="rubyctl.py practice", allow_abbrev=False,
+                                 description="Fictional personal watches only, in a strict synthetic shadow profile.")
+    ap.add_argument("op", choices=("inspect", "opt-in", "pause", "correct", "forget", "revoke"))
+    ap.add_argument("token", nargs="?", help="correct/forget only: the current token from inspect")
+    args = ap.parse_args(argv)
+    home = Path(os.environ.get("HERMES_HOME", ""))
+    if not home.is_absolute() or home.parts[-2:] != ("profiles", "ruby"):
+        print(json.dumps({"error": "ruby_profile_required"}))
+        return 2
+    result = watch_controls.command(home / "workspace", args.op, token=args.token)
+    print(json.dumps(result, sort_keys=True))
+    return 2 if "error" in result else 0
+
+
+# ---------------------------------------------------------------- host relay (``rubyctl relay``)
+
+RELAY_TEXT_MAX = 400
+
+
+def relay_main(argv: list[str]) -> int:
+    """``relay status | enable --host H --platform P --target-digest SHA256 [--confirm CODE] | disable | disconnect |
+    take --generation N [--limit N] | confirm --ref delivery:N (--message-id ID [...] | --evidence host_ack) [--delivered-at ISO] |
+    decline --ref delivery:N --reason CODE | feedback
+    --reply-to ID --inbound-id ID [--ref delivery:N] (reply text on stdin) | history [--days N]`` for the ruby profile of ``--hermes-home`` (``ruby.host_relay``). One JSON object
+    on stdout; refusals are ``{"error": code}`` (exit 1; ``take --limit`` outside 1..8 is ``invalid_limit``). ``take``
+    is the only output that carries offer text."""
+    ap = argparse.ArgumentParser(prog="rubyctl.py relay", allow_abbrev=False)
+    ap.add_argument("verb", choices=["status", "enable", "disable", "disconnect", "take", "confirm", "decline",
+                                     "feedback", "history"])
+    ap.add_argument("--confirm")
+    ap.add_argument("--delivered-at")
+    ap.add_argument("--hermes-home", default=str(default_hermes_home()))
+    ap.add_argument("--host")
+    ap.add_argument("--platform")
+    ap.add_argument("--target-digest")
+    ap.add_argument("--ref")
+    ap.add_argument("--message-id", action="append", default=[])
+    ap.add_argument("--evidence", default="message_id", choices=["message_id", "host_ack"])
+    ap.add_argument("--limit", type=int, default=1)
+    ap.add_argument("--generation", type=int)
+    ap.add_argument("--reason")
+    ap.add_argument("--reply-to")
+    ap.add_argument("--inbound-id")
+    ap.add_argument("--days", type=int, default=7)
+    a = ap.parse_args(argv)
+
+    def out(doc, rc: int = 0) -> int:
+        print(json.dumps(doc, sort_keys=True, ensure_ascii=True))
+        return rc
+    home = Path(a.hermes_home).expanduser().absolute()
+    if _redirected_home(home):
+        return out({"error": "redirected_home"}, 2)
+    P = paths(home.resolve())
+    if not P["profile"].is_dir() or not P["data"].is_dir():
+        return out({"error": "not_installed"}, 1)
+    os.environ["RUBY_DATA"] = str(P["data"])
+    from ruby import host_relay, store
+    now = datetime.now(timezone.utc)
+    if os.environ.get("RUBY_NOW"):               # the same pinned clock convention as ``rubyctl context``
+        try:
+            now = datetime.fromisoformat(os.environ["RUBY_NOW"])
+        except ValueError:
+            return out({"error": "bad_clock"}, 2)
+        if now.tzinfo is None:
+            return out({"error": "bad_clock"}, 2)
+        now = now.astimezone(timezone.utc)
+    try:
+        if a.verb == "status":
+            return out(host_relay.status(P["data"]))
+        if a.verb == "enable":
+            return out(host_relay.enable(P["data"], host=a.host, platform=a.platform, target_sha256=a.target_digest,
+                                         now=now, confirm=a.confirm))
+        if a.verb in ("disable", "disconnect"):
+            conn = store.open_existing(P["data"])
+            try:
+                fn = host_relay.disable if a.verb == "disable" else host_relay.disconnect
+                return out(fn(P["data"], now=now, conn=conn))
+            finally:
+                if conn is not None:
+                    conn.close()
+        conn = store.open_existing(P["data"])
+        if conn is None:
+            return out({"error": "store_unavailable"}, 1)
+        try:
+            if a.verb == "take":
+                if a.generation is None or not 1 <= a.generation < 10**9:
+                    return out({"error": "generation_required"}, 1)
+                if not 1 <= a.limit <= host_relay.MAX_TAKE:   # never the "nothing to send" answer (it took nothing)
+                    return out({"error": "invalid_limit"}, 1)
+                return out({"handoffs": host_relay.take(conn, data=P["data"], now=now, limit=a.limit,
+                                                       generation=a.generation)})
+            if a.verb == "confirm":
+                when = None
+                if a.delivered_at:
+                    try:
+                        when = datetime.fromisoformat(a.delivered_at)
+                    except ValueError:
+                        return out({"error": "invalid_delivered_at"}, 1)
+                    if when.tzinfo is None:
+                        return out({"error": "invalid_delivered_at"}, 1)
+                return out(host_relay.confirm(conn, data=P["data"], now=now, ref=a.ref, message_ids=a.message_id,
+                                              evidence=a.evidence, delivered_at=when))
+            if a.verb == "decline":
+                return out(host_relay.decline(conn, data=P["data"], now=now, ref=a.ref, reason=a.reason))
+            if a.verb == "feedback":
+                raw = sys.stdin.buffer.read(RELAY_TEXT_MAX * 4 + 1)
+                text = raw.decode("utf-8", "replace") if len(raw) <= RELAY_TEXT_MAX * 4 else ""
+                return out(host_relay.feedback(conn, data=P["data"], now=now, reply_to=a.reply_to,
+                                               inbound_id=a.inbound_id, text=text, ref=a.ref))
+            return out({"history": host_relay.history(conn, data=P["data"], now=now, days=a.days)})
+        finally:
+            conn.close()
+    except Exception as exc:  # noqa: BLE001 — a code only, never the module's text
+        return out({"error": _notice_error(exc)}, 1)
+
+
+IMSG_TEST_TEXT = "iMessage setup test. Reply to this message to check Ruby's connection."
+IMSG_PERMISSIONS = ("In System Settings > Privacy & Security, give Full Disk Access to the app that runs Ruby "
+               "(your terminal for setup; the gateway host for background use). For sending, allow that app "
+               "to control Messages under Automation. Sign in to Messages first. Restart that host after changing "
+               "permissions. Contacts permission is optional; the handle is always shown.")
+
+
+class ImsgSetupError(ValueError):
+    pass
+
+
+def imsg_binding_for(chat: dict, home: Path, binary: str) -> dict:
+    if not isinstance(chat, dict):
+        raise ImsgSetupError("Chat identity unavailable; update imsg and try again.")
+    handle = imsg_config.handle_of(chat.get("guid")) if isinstance(chat.get("guid"), str) else None
+    if (handle is None or chat.get("is_group") is not False or chat.get("participants") != [handle]
+            or chat.get("service") not in ("iMessage", "iMessageLite")):
+        raise ImsgSetupError("Only one-person iMessage chats are supported. Groups, SMS and unknown services are refused.")
+    doc = {"enabled": True, "owner": home.name, "chat_guid": chat["guid"], "chat_rowid": chat.get("id"),
+           "allowed_sender": handle, "imsg_bin": binary, "plain_owner": False}
+    imsg_config.parse(doc, profile_home=home)
+    return doc
+
+
+def _imsg_private_home(home: Path) -> None:
+    # Never write through a linked profile or parent; the CLI also fences redirected homes.
+    if not home.is_dir() or any(p.is_symlink() for p in (home, *home.parents)):
+        raise ImsgSetupError("Profile is missing or linked. Create a real Ruby profile first.")
+    from ruby.missions.permissions import check_dir, UnsafeStorage
+    try:
+        check_dir(home)
+    except UnsafeStorage:
+        raise ImsgSetupError("Profile is not private. Restrict it to your user before setup.") from None
+
+
+def _imsg_save_new(home: Path, doc: dict) -> None:
+    """Create, never replace, an owner-only binding. Existing hand-installed settings are never changed."""
+    _imsg_private_home(home)
+    data = (json.dumps(doc, indent=2) + "\n").encode()
+    fd = os.open(home / imsg_config.CONFIG_NAME, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+    except BaseException:
+        # Leave a partial file for the operator rather than accidentally removing a raced replacement.
+        raise
+
+
+def imsg_guided(home: Path, *, ask=input, show=print, run=subprocess.run, which=shutil.which,
+           system=platform.system, rpc_factory=None, send=None) -> int:
+    try:
+        if system() != "Darwin":
+            raise ImsgSetupError("iMessage needs a Mac. Windows and Linux are not supported.")
+        _imsg_private_home(home)
+        if os.path.lexists(home / imsg_config.CONFIG_NAME):
+            raise ImsgSetupError("imsg.json already exists; setup leaves it unchanged. See docs/IMESSAGE.md to review it.")
+        binary = which("imsg")
+        if not binary:
+            raise ImsgSetupError("imsg is missing. Install it separately: brew install steipete/tap/imsg; then retry.")
+        result = run([binary, "--help"], capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=15)
+        if result.returncode or not re.search(r"\bimsg 0\.20\.0\b", result.stdout):
+            raise ImsgSetupError("Setup is qualified for imsg 0.20.0. Install that version or check compatibility first.")
+        show(IMSG_PERMISSIONS)
+        with (rpc_factory(binary) if rpc_factory else ImsgRpcSession(binary)) as rpc:
+            status = rpc.call("status", {}, timeout=15)
+            if not isinstance(status, dict) or (status.get("database") or {}).get("ready") is not True:
+                raise ImsgSetupError("Messages database unavailable: check Full Disk Access and sign-in. " + IMSG_PERMISSIONS)
+            rows = rpc.call("chats.list", {"limit": 30}, timeout=15)
+            chats = rows.get("chats", []) if isinstance(rows, dict) else []
+            choices = []
+            for chat in chats:
+                try:
+                    doc = imsg_binding_for(chat, home, binary)
+                except (ImsgSetupError, imsg_config.ConfigError):
+                    continue
+                choices.append(chat)
+                show(f"{len(choices)}. Person: {chat.get('contact_name') or chat.get('name') or doc['allowed_sender']!r}; "
+                     f"handle: {doc['allowed_sender']!r}; chat: {doc['chat_guid']!r}; id: {doc['chat_rowid']}")
+            if not choices:
+                raise ImsgSetupError("No eligible private iMessage chat. Start a one-person iMessage conversation in Messages first.")
+            selection = ask("Choose a chat number (blank cancels): ").strip()
+            if not selection:
+                return 0
+            if not selection.isdecimal() or not 1 <= int(selection) <= len(choices):
+                raise ImsgSetupError("Choose one of the displayed chat numbers; nothing was sent.")
+            chosen = choices[int(selection) - 1]
+            fresh = rpc.call("chats.get", {"chat_id": chosen["id"]}, timeout=15)
+            doc = imsg_binding_for(fresh, home, binary)
+            if any(fresh.get(k) != chosen.get(k) for k in ("id", "guid", "participants", "service", "is_group")):
+                raise ImsgSetupError("Chat identity changed; nothing was sent. Start setup again.")
+            show(f"Chosen person: {fresh.get('contact_name') or fresh.get('name') or doc['allowed_sender']!r}; "
+                 f"handle: {doc['allowed_sender']!r}; chat: {doc['chat_guid']!r}; id: {doc['chat_rowid']}")
+        if ask("Send ONE fixed test message to this person and select iMessage for Ruby sends if confirmed? Type yes: ") != "yes":
+            show("Cancelled. Nothing sent or saved.")
+            return 0
+        _imsg_private_home(home)
+        if os.path.lexists(home / imsg_config.CONFIG_NAME):
+            raise ImsgSetupError("imsg.json appeared during setup; nothing was sent or changed.")
+        cfg = imsg_config.parse(doc, profile_home=home)
+        out = (send or imsg_outbound.send)(cfg, IMSG_TEST_TEXT, now=datetime.now(timezone.utc), correlation="setup")
+        if not out.confirmed:
+            show("Test not confirmed (" + out.state + "). It may have arrived. Never retry an uncertain send. "
+                 "No binding saved; inspect the local ledger before another attempt. " + IMSG_PERMISSIONS)
+            return 1
+        _imsg_save_new(home, doc)
+        show("Test confirmed; private imsg.json saved. Sending is now selected for Ruby; existing holds and practice "
+             "mode still apply. Receiving stays off until you enable ruby_imsg and platforms.imsg in Hermes, "
+             "set IMSG_ALLOWED_USERS to the chosen handle, and restart your Ruby gateway. See docs/IMESSAGE.md.")
+        return 0
+    except (ImsgSetupError, imsg_config.ConfigError, OSError, ValueError, TimeoutError, subprocess.SubprocessError) as exc:
+        # Never print provider errors: they can contain private chat metadata.
+        show(str(exc) if isinstance(exc, ImsgSetupError) else "Setup refused (" + type(exc).__name__ + "). " + IMSG_PERMISSIONS)
+        return 2
+    except Exception as exc:
+        show("imsg unavailable (" + type(exc).__name__ + "). " + IMSG_PERMISSIONS)
+        return 2
+
+def imessage_cmd(argv: list[str]) -> int:
+    """Explicit, local terminal setup; never run by install or upgrade."""
+    ap = argparse.ArgumentParser(prog="rubyctl.py imessage", allow_abbrev=False)
+    ap.add_argument("verb", choices=["setup"])
+    ap.add_argument("--hermes-home", default=str(default_hermes_home()))
+    a = ap.parse_args(argv)
+    home = Path(a.hermes_home).expanduser().absolute()
+    if refusal := _redirected_home(home):
+        print(refusal)
+        return 2
+    return imsg_guided(paths(home)["profile"])
+
+
+def checkins_cmd(argv: list[str]) -> int:
+    """``checkins [status] | prose-mode strict|model_first | max-chars 320|600|800 | multi-item on|off``."""
+    from ruby import checkin_mode, controls, store
+    usage = ("usage: rubyctl.py checkins [status] | prose-mode strict|model_first | "
+             "max-chars 320|600|800 | multi-item on|off [--json] [--data-dir DIR]")
+    as_json = False
+    opts: dict[str, str | None] = {"--data-dir": None, "--hermes-home": None}
+    rest: list[str] = []
+    i = 0
+    while i < len(argv):
+        t = argv[i]
+        key = "--hermes-home" if t == "--home" else t
+        if t == "--json":
+            as_json = True
+        elif key in opts and i + 1 < len(argv):
+            opts[key] = argv[i + 1]
+            i += 1
+        else:
+            rest.append(t)
+        i += 1
+    home = Path(opts["--hermes-home"] or default_hermes_home()).expanduser().absolute()
+    if not opts["--data-dir"] and (refusal := _redirected_home(home)):
+        print(refusal)
+        return 2
+    home = home.resolve()
+    data = Path(opts["--data-dir"]).expanduser() if opts["--data-dir"] else paths(home)["data"]
+    key_map = {"prose-mode": "prose_mode", "max-chars": "max_chars", "multi-item": "multi_item"}
+    if rest and rest != ["status"]:
+        if len(rest) != 2 or rest[0] not in key_map:
+            print(usage)
+            return 2
+        k = key_map[rest[0]]
+        raw_val = rest[1]
+        val: object = int(raw_val) if k == "max_chars" and raw_val.isdigit() else raw_val
+        if not checkin_mode.valid(k, val):
+            print(usage)
+            return 2
+        try:
+            checkin_mode.save(data, k, val)
+        except (ValueError, controls.ControlsError) as exc:
+            msg = str(exc)
+            if as_json:
+                print(json.dumps({"ok": False, "code": msg}, sort_keys=True))
+            else:
+                print(f"REFUSED: {msg}")
+            return 2
+    state = checkin_mode.load(data)
+    if as_json:
+        print(json.dumps({"ok": True, "checkins": state}, sort_keys=True))
+        return 0
+    print(f"Check-ins: prose_mode {state['prose_mode']}, max_chars {state['max_chars']}, "
+          f"multi_item {state['multi_item']}")
+    return 0
+
+
+def research_cmd(argv: list[str]) -> int:
+    """``research [status] | mode off|offer_only|auto_prepare | sources <csv> | daily-runs <1-10> | max-budget <usd> | auto-deliver on|off | jobs``."""
+    from ruby import controls, research_mode, research_worker
+    usage = ("usage: rubyctl.py research [status] | mode off|offer_only|auto_prepare | sources <csv> | "
+             "daily-runs <1-10> | max-budget <usd> | auto-deliver on|off | jobs [--json] [--data-dir DIR]")
+    as_json = False
+    opts: dict[str, str | None] = {"--data-dir": None, "--hermes-home": None}
+    rest: list[str] = []
+    i = 0
+    while i < len(argv):
+        t = argv[i]
+        key = "--hermes-home" if t == "--home" else t
+        if t == "--json":
+            as_json = True
+        elif key in opts and i + 1 < len(argv):
+            opts[key] = argv[i + 1]
+            i += 1
+        else:
+            rest.append(t)
+        i += 1
+    home = Path(opts["--hermes-home"] or default_hermes_home()).expanduser().absolute()
+    if not opts["--data-dir"] and (refusal := _redirected_home(home)):
+        print(refusal)
+        return 2
+    home = home.resolve()
+    data = Path(opts["--data-dir"]).expanduser() if opts["--data-dir"] else paths(home)["data"]
+    if rest == ["jobs"]:
+        jobs = research_worker.list_jobs(data)
+        if as_json:
+            print(json.dumps({"ok": True, "jobs": jobs}, sort_keys=True))
+        else:
+            for j in jobs:
+                print(f"{j['id']} [{j['state']}] {j['topic'][:80]}")
+            if not jobs:
+                print("no research jobs")
+        return 0
+    key_map = {
+        "mode": "mode", "sources": "sources", "daily-runs": "daily_runs",
+        "max-budget": "max_budget_usd", "auto-deliver": "auto_deliver",
+    }
+    if rest and rest != ["status"]:
+        if len(rest) != 2 or rest[0] not in key_map:
+            print(usage)
+            return 2
+        k = key_map[rest[0]]
+        raw_val = rest[1]
+        val: object
+        if k == "sources":
+            val = [s.strip() for s in raw_val.split(",") if s.strip()]
+        elif k == "daily_runs":
+            val = int(raw_val) if raw_val.isdigit() else raw_val
+        elif k == "max_budget_usd":
+            try:
+                val = float(raw_val)
+            except ValueError:
+                val = raw_val
+        else:
+            val = raw_val
+        if not research_mode.valid(k, val):
+            print(usage)
+            return 2
+        try:
+            research_mode.save(data, k, val)
+        except (ValueError, controls.ControlsError) as exc:
+            msg = str(exc)
+            if as_json:
+                print(json.dumps({"ok": False, "code": msg}, sort_keys=True))
+            else:
+                print(f"REFUSED: {msg}")
+            return 2
+    state = research_mode.load(data)
+    jobs = research_worker.list_jobs(data, limit=10)
+    if as_json:
+        print(json.dumps({"ok": True, "research": state, "jobs": jobs}, sort_keys=True))
+        return 0
+    print(f"Research: mode {state['mode']}, sources {','.join(state['sources'])}, "
+          f"daily_runs {state['daily_runs']}, max_budget_usd {state['max_budget_usd']:.2f}, "
+          f"auto_deliver {state['auto_deliver']}")
+    return 0
+
+
+def adaptive_goals_cmd(argv: list[str]) -> int:
+    """``adaptive-goals [status] | mode off|suggest|auto_adjust_temp | max-days <1-14> | step-down on|off | spawn-prep on|off | list``."""
+    from ruby import adaptive_goals, adaptive_goals_mode, controls
+    usage = ("usage: rubyctl.py adaptive-goals [status] | mode off|suggest|auto_adjust_temp | "
+             "max-days <1-14> | step-down on|off | spawn-prep on|off | list [--json] [--data-dir DIR]")
+    as_json = False
+    opts: dict[str, str | None] = {"--data-dir": None, "--hermes-home": None}
+    rest: list[str] = []
+    i = 0
+    while i < len(argv):
+        t = argv[i]
+        key = "--hermes-home" if t == "--home" else t
+        if t == "--json":
+            as_json = True
+        elif key in opts and i + 1 < len(argv):
+            opts[key] = argv[i + 1]
+            i += 1
+        else:
+            rest.append(t)
+        i += 1
+    home = Path(opts["--hermes-home"] or default_hermes_home()).expanduser().absolute()
+    if not opts["--data-dir"] and (refusal := _redirected_home(home)):
+        print(refusal)
+        return 2
+    home = home.resolve()
+    data = Path(opts["--data-dir"]).expanduser() if opts["--data-dir"] else paths(home)["data"]
+    if rest == ["list"]:
+        rows = adaptive_goals.list_adaptations(data)
+        if as_json:
+            print(json.dumps({"ok": True, "adaptations": rows}, sort_keys=True))
+        else:
+            for r in rows:
+                print(f"{r['id']} [{r['state']}] goal={r['goal_id']} {r['temp_cadence']} until {r['expires_on']}")
+            if not rows:
+                print("no adaptations")
+        return 0
+    if len(rest) == 2 and rest[0] in ("approve", "decline", "revert"):
+        fn = {"approve": adaptive_goals.approve, "decline": adaptive_goals.decline,
+              "revert": adaptive_goals.revert}[rest[0]]
+        res = fn(data, rest[1])
+        if as_json:
+            print(json.dumps(res, sort_keys=True))
+        else:
+            print(f"{res.get('adaptation_id', rest[1])}: {res.get('state') or res.get('code')}")
+        return 0 if res.get("ok") else 2
+    key_map = {
+        "mode": "mode", "max-days": "max_exception_days",
+        "step-down": "allow_difficulty_step_down", "spawn-prep": "spawn_prep_work",
+    }
+    if rest and rest != ["status"]:
+        if len(rest) != 2 or rest[0] not in key_map:
+            print(usage)
+            return 2
+        k = key_map[rest[0]]
+        raw_val = rest[1]
+        val: object = int(raw_val) if k == "max_exception_days" and raw_val.isdigit() else raw_val
+        if not adaptive_goals_mode.valid(k, val):
+            print(usage)
+            return 2
+        try:
+            adaptive_goals_mode.save(data, k, val)
+        except (ValueError, controls.ControlsError) as exc:
+            msg = str(exc)
+            if as_json:
+                print(json.dumps({"ok": False, "code": msg}, sort_keys=True))
+            else:
+                print(f"REFUSED: {msg}")
+            return 2
+    state = adaptive_goals_mode.load(data)
+    rows = adaptive_goals.list_adaptations(data, limit=10)
+    if as_json:
+        print(json.dumps({"ok": True, "adaptive_goals": state, "adaptations": rows}, sort_keys=True))
+        return 0
+    print(f"Adaptive goals: mode {state['mode']}, max_exception_days {state['max_exception_days']}, "
+          f"step_down {state['allow_difficulty_step_down']}, spawn_prep {state['spawn_prep_work']}")
+    return 0
+
+
+def autonomy_cmd(argv: list[str]) -> int:
+    """``autonomy [status] | drafts off|ask|auto_draft | tasks-calendar off|ask|act_with_undo | browser off|read_only|ask_interactive | scans on|off | scan-categories <csv> | risk-review on|off | actions | opportunities``."""
+    from ruby import autonomy_engine, autonomy_mode, controls
+    usage = ("usage: rubyctl.py autonomy [status] | drafts off|ask|auto_draft | "
+             "tasks-calendar off|ask|act_with_undo | browser off|read_only|ask_interactive | "
+             "scans on|off | scan-categories <csv> | risk-review on|off | actions | opportunities [--json] [--data-dir DIR]")
+    as_json = False
+    opts: dict[str, str | None] = {"--data-dir": None, "--hermes-home": None}
+    rest: list[str] = []
+    i = 0
+    while i < len(argv):
+        t = argv[i]
+        key = "--hermes-home" if t == "--home" else t
+        if t == "--json":
+            as_json = True
+        elif key in opts and i + 1 < len(argv):
+            opts[key] = argv[i + 1]
+            i += 1
+        else:
+            rest.append(t)
+        i += 1
+    home = Path(opts["--hermes-home"] or default_hermes_home()).expanduser().absolute()
+    if not opts["--data-dir"] and (refusal := _redirected_home(home)):
+        print(refusal)
+        return 2
+    home = home.resolve()
+    data = Path(opts["--data-dir"]).expanduser() if opts["--data-dir"] else paths(home)["data"]
+    if rest == ["actions"]:
+        rows = autonomy_engine.list_actions(data)
+        if as_json:
+            print(json.dumps({"ok": True, "actions": rows}, sort_keys=True))
+        else:
+            for r in rows:
+                print(f"{r['id']} [{r['state']}] {r['capability']}:{r['operation']} — {r['target_summary'][:60]}")
+            if not rows:
+                print("no autonomy actions")
+        return 0
+    if rest == ["opportunities"]:
+        rows = autonomy_engine.list_opportunities(data)
+        if as_json:
+            print(json.dumps({"ok": True, "opportunities": rows}, sort_keys=True))
+        else:
+            for r in rows:
+                print(f"{r['id']} [{r['state']}] {r['category']} — {r['headline'][:80]}")
+            if not rows:
+                print("no opportunity findings")
+        return 0
+    if len(rest) == 2 and rest[0] in ("approve", "undo"):
+        fn = autonomy_engine.approve_action if rest[0] == "approve" else autonomy_engine.undo_action
+        res = fn(data, rest[1])
+        if as_json:
+            print(json.dumps(res, sort_keys=True))
+        else:
+            print(f"{res.get('action_id', rest[1])}: {res.get('state') or res.get('code')}")
+        return 0 if res.get("ok") else 2
+    key_map = {
+        "drafts": "drafts", "tasks-calendar": "tasks_calendar", "browser": "browser_legwork",
+        "scans": "opportunity_scans", "scan-categories": "scan_categories", "risk-review": "require_risk_review",
+    }
+    if rest and rest != ["status"]:
+        if len(rest) != 2 or rest[0] not in key_map:
+            print(usage)
+            return 2
+        k = key_map[rest[0]]
+        raw_val = rest[1]
+        val: object = [s.strip() for s in raw_val.split(",") if s.strip()] if k == "scan_categories" else raw_val
+        if not autonomy_mode.valid(k, val):
+            print(usage)
+            return 2
+        try:
+            autonomy_mode.save(data, k, val)
+        except (ValueError, controls.ControlsError) as exc:
+            msg = str(exc)
+            if as_json:
+                print(json.dumps({"ok": False, "code": msg}, sort_keys=True))
+            else:
+                print(f"REFUSED: {msg}")
+            return 2
+    state = autonomy_mode.load(data)
+    actions = autonomy_engine.list_actions(data, limit=10)
+    opps = autonomy_engine.list_opportunities(data, limit=10)
+    if as_json:
+        print(json.dumps({"ok": True, "autonomy": state, "actions": actions, "opportunities": opps}, sort_keys=True))
+        return 0
+    print(f"Autonomy: drafts {state['drafts']}, tasks_calendar {state['tasks_calendar']}, "
+          f"browser {state['browser_legwork']}, scans {state['opportunity_scans']} "
+          f"({','.join(state['scan_categories'])}), risk_review {state['require_risk_review']}")
+    return 0
+
+
+def triage_cmd(argv: list[str]) -> int:
+    """``triage [status] | mode off|glide9_triage | threshold <0.05-0.80> | endpoint <host:port> | fail-open on|off``."""
+    from ruby import controls, triage_mode
+    usage = ("usage: rubyctl.py triage [status] | mode off|glide9_triage | threshold <0.05-0.80> | "
+             "endpoint <host:port> | fail-open on|off [--json] [--data-dir DIR]")
+    as_json = False
+    opts: dict[str, str | None] = {"--data-dir": None, "--hermes-home": None}
+    rest: list[str] = []
+    i = 0
+    while i < len(argv):
+        t = argv[i]
+        key = "--hermes-home" if t == "--home" else t
+        if t == "--json":
+            as_json = True
+        elif key in opts and i + 1 < len(argv):
+            opts[key] = argv[i + 1]
+            i += 1
+        else:
+            rest.append(t)
+        i += 1
+    home = Path(opts["--hermes-home"] or default_hermes_home()).expanduser().absolute()
+    if not opts["--data-dir"] and (refusal := _redirected_home(home)):
+        print(refusal)
+        return 2
+    home = home.resolve()
+    data = Path(opts["--data-dir"]).expanduser() if opts["--data-dir"] else paths(home)["data"]
+    key_map = {"mode": "mode", "threshold": "threshold", "endpoint": "endpoint", "fail-open": "fail_open"}
+    if rest and rest != ["status"]:
+        if len(rest) != 2 or rest[0] not in key_map:
+            print(usage)
+            return 2
+        k = key_map[rest[0]]
+        raw_val = rest[1]
+        val: object
+        if k == "threshold":
+            try:
+                val = float(raw_val)
+            except ValueError:
+                val = raw_val
+        else:
+            val = raw_val
+        if not triage_mode.valid(k, val):
+            print(usage)
+            return 2
+        try:
+            triage_mode.save(data, k, val)
+        except (ValueError, controls.ControlsError) as exc:
+            msg = str(exc)
+            if as_json:
+                print(json.dumps({"ok": False, "code": msg}, sort_keys=True))
+            else:
+                print(f"REFUSED: {msg}")
+            return 2
+    state = triage_mode.load(data)
+    if as_json:
+        print(json.dumps({"ok": True, "triage": state}, sort_keys=True))
+        return 0
+    print(f"Triage: mode {state['mode']}, threshold {state['threshold']:.2f}, "
+          f"endpoint {state['endpoint']}, fail_open {state['fail_open']}")
+    return 0
+
+
 def main() -> int:
     _safe_console()
+    if sys.argv[1:2] == ["imessage"]:
+        return imessage_cmd(sys.argv[2:])
+    if sys.argv[1:2] == ["practice"]:
+        return practice_main(sys.argv[2:])
     if sys.argv[1:2] == ["goals"]:   # its own option set (goal options would trip the shared parser below)
         return goals_cmd(sys.argv[2:])
+    if sys.argv[1:2] == ["notes"]:   # the switch of the "What Ruby should bring up" notes
+        return goals_cmd(sys.argv[2:], kind="notes")
+    if sys.argv[1:2] == ["checkins"]:
+        return checkins_cmd(sys.argv[2:])
+    if sys.argv[1:2] == ["research"]:
+        return research_cmd(sys.argv[2:])
+    if sys.argv[1:2] == ["adaptive-goals"]:
+        return adaptive_goals_cmd(sys.argv[2:])
+    if sys.argv[1:2] == ["autonomy"]:
+        return autonomy_cmd(sys.argv[2:])
+    if sys.argv[1:2] == ["triage"]:
+        return triage_cmd(sys.argv[2:])
+    if sys.argv[1:2] == ["channels"]:
+        return channels_main(sys.argv[2:])
     if sys.argv[1:2] == ["notices"]:   # W2 native notices: its own option set, the ruby profile only
         return notices_main(sys.argv[2:])
+    if sys.argv[1:2] == ["apple"]:     # issue #39: built-in Apple Calendar / Reminders reader (status, setup)
+        return apple_main(sys.argv[2:])
+    if sys.argv[1:2] == ["calendar"]:
+        import calendarctl
+        target = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+        target.add_argument("--hermes-home", "--home", type=Path, default=default_hermes_home())
+        opts, rest = target.parse_known_args(sys.argv[2:])
+        return calendarctl.main(["--home", str(opts.hermes_home), *rest])
+    if sys.argv[1:2] == ["monitor"]:   # opt-in check monitor (monitorctl): its own option set
+        import monitorctl
+        return monitorctl.main(sys.argv[2:])
+    if sys.argv[1:2] == ["relay"]:     # host relay (ruby.host_relay): its own option set, the ruby profile only
+        return relay_main(sys.argv[2:])
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("cmd", choices=["install", "upgrade", "reschedule", "uninstall", "status", "verify", "hold", "unhold", "facts",
                                         "bench", "mode", "digest", "bench-export", "questions", "asks", "intake", "context",
                                         "dream", "level", "hands", "patterns", "deferrals", "rhythm",
-                                        "dayplan", "firewall", "missions", "providers"])
+                                        "dayplan", "firewall", "missions", "providers", "lookups",
+                                        "suggestions", "channels"])
     ap.add_argument("rest", nargs="*", help="facts: list | show <id> | forget <id>; mode: pilot | shadow; "
                                             "questions / asks: list; intake: list | status; "
                                             "dream: status | run --dry-run; level: [set <type> <level>]; "
-                                            "hands: install | upgrade | status | verify | uninstall | undo <token>; "
+                                            "hands: install | upgrade | status | verify | uninstall | undo <token> | "
+                                            "reminders status|on|off; lookups / suggestions: status | on | off; "
                                             "rhythm: status | set-mode off|shadow|live | unmute <slot>; "
-                                            "dayplan: status | show [--date D] | set-mode off|shadow|live | set-calendar ID; "
+                                            "dayplan: status | titles | show [--date D] | set-mode off|shadow|live | set-calendar ID | "
+                                            "pick [REF ... | none]; "
                                             "missions: status | enable | disable | remove | recover")
     ap.add_argument("--date", dest="day", help="dayplan show: local date YYYY-MM-DD (default today)")
     ap.add_argument("--by", help="mode / level / rhythm set: who is switching (default: the OS user)")
@@ -2938,9 +4383,14 @@ def main() -> int:
     home = Path(a.hermes_home).expanduser().absolute()
     # Installer, scheduler and hands commands refuse a redirected --hermes-home (``hands undo`` only when its queue
     # comes from the home, i.e. without --data-dir); ``goals`` checks in goals_cmd. hold / unhold are unchanged.
+    # Every other command refuses too when it would change the store it finds through the home (``HOME_POLICY``);
+    # its read-only forms and an explicit --data-dir run as before.
     home_bound = ("install", "upgrade", "reschedule", "uninstall", "status", "verify", "hands", "missions")
-    if (a.cmd in home_bound and not (a.cmd == "hands" and a.rest[:1] == ["undo"] and a.data_dir)
-            and (refusal := _redirected_home(home))):
+    if a.cmd in home_bound:
+        checked = not (a.cmd == "hands" and a.rest[:1] == ["undo"] and a.data_dir)
+    else:
+        checked = HOME_POLICY.get(a.cmd) != "exempt" and not a.data_dir and not _reads_only(a.cmd, a.rest)
+    if checked and (refusal := _redirected_home(home)):
         print(refusal)
         return 2
     home = home.resolve()
@@ -2960,7 +4410,13 @@ def main() -> int:
         if a.rest[:1] == ["undo"]:
             return hands_undo_cmd(data, a.rest)
         import handsctl  # the ruby-hands profile skeleton (install | upgrade | status | verify | uninstall)
-        return handsctl.hands_cmd(home, a.rest, a.dry_run, a.json, a.force)
+        if a.rest == ["reminders", "off"] and not a.dry_run:
+            off = hands_reminders_cmd(data, False, a.by)    # #37: turning off always works on Ruby's side first
+            return max(off, handsctl.hands_cmd(home, a.rest, a.dry_run, a.json, a.force))
+        rc = handsctl.hands_cmd(home, a.rest, a.dry_run, a.json, a.force)
+        if rc == 0 and a.rest == ["reminders", "on"] and not a.dry_run:
+            return hands_reminders_cmd(data, True, a.by)     # #37: Ruby's own switch, after Hands accepted its own
+        return rc
     if a.cmd == "missions":
         if a.data_dir:
             ap.error("--data-dir does not apply to missions (the job lives in the profile's own cron store)")
@@ -2983,6 +4439,10 @@ def main() -> int:
         return rhythm_cmd(data, a.rest, a.by)
     if a.cmd == "dayplan":
         return dayplan_cmd(data, a.rest, a.by, a.day)
+    if a.cmd == "lookups":
+        return lookups_cmd(data, a.rest, a.by)
+    if a.cmd == "suggestions":
+        return suggestions_cmd(data, a.rest, a.by)
     if a.cmd == "digest":
         return digest_cmd(data)
     if a.cmd == "firewall":
@@ -3011,6 +4471,8 @@ def main() -> int:
             return 0 if a.cmd == "status" else 1
         rc = verify_installed(home)
         if a.cmd == "status":
+            import monitorctl
+            print(monitorctl.status_line(P, datetime.now(timezone.utc)))
             print(mission_line(P))
             print(mission_actions_line(P))
             print(budgets_report(data))
@@ -3020,17 +4482,27 @@ def main() -> int:
             print(dayplan_report(data))
             firewall_cmd(data, ["status"], dry=False, as_json=False)
         print(admin_report(P["profile"]))   # a warning only: never changes the exit code
+        for line in compat_warning_lines(agent_dir()):   # degraded native delivery: warning only
+            print(line)
         return rc
     if a.cmd == "hold":
         if not P["profile"].is_dir():
             print(f"REFUSED: profile {PROFILE!r} does not exist at {P['profile']}")
             return 2
         P["data"].mkdir(parents=True, exist_ok=True)
-        P["hold"].write_text(datetime.now().astimezone().isoformat(timespec="seconds"))
+        from ruby import hold_lock, host_relay, phone
+        with hold_lock.writing(P["data"]):
+            since = host_relay.hold_since(P["data"], datetime.now().astimezone())
+            phone._atomic_write(P["hold"], since.isoformat(timespec="seconds"))
         print(f"HOLD on: {P['hold']}")
         return 0
     if a.cmd == "unhold":
-        P["hold"].unlink(missing_ok=True)
+        from ruby import hold_lock, phone
+        if P["data"].is_dir():
+            with hold_lock.locked(P["data"]):
+                if os.path.lexists(P["hold"]) and not phone._remove_hold(P["data"], None):
+                    print("REFUSED: HOLD changed")
+                    return 2
         print("HOLD off")
         return 0
     return 1

@@ -6,6 +6,7 @@ compare as text and never depend on the local offset.
 from __future__ import annotations
 
 import json
+import re
 import os
 import sqlite3
 import stat
@@ -13,7 +14,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 from .paths import LEGACY_STATE_NAMES, STATE_NAMES, db_path
-from .schedule import to_utc
+from .schedule import local_day_bounds, to_local, to_utc
 
 LANES = ("personal", "business", "work")
 FEEDBACK_LABELS = ("useful", "not_useful", "tune", "no_reaction")
@@ -1351,9 +1352,11 @@ MIGRATIONS: list[str] = [
     """,
 ]
 SNAPSHOT_RETENTION_DAYS = 14  # spec §3
-SNAPSHOT_DROP_FIELDS = ("body",)  # spec §4: mail bodies are never persisted
+SNAPSHOT_DROP_FIELDS = ("body", "find")  # spec §4: mail bodies are never persisted; nor (issue #28) a find's details
 # spec §4 notes rule: note text (title, folder, body) is never persisted; only the pointer ref + title hash stay.
 SNAPSHOT_DROP_BY_SOURCE = {"notes_obsidian": ("body", "title", "folder"), "notes_apple": ("body", "title", "folder")}
+# issue #40: every notes source (``notes_<kind>``, ``collectors.notes_contract``) keeps the same rule
+NOTE_SOURCE = re.compile(r"notes_[a-z][a-z0-9]{1,23}", re.ASCII)
 # Decisions that evaluated (consumed) a slot; failed / skipped / held / leased ticks never consume eligibility.
 CONSUMED_DECISIONS = ("ran_noop", "gated_silent", "model_silent", "offer", "question")
 SCHEMA_VERSION = len(MIGRATIONS)
@@ -1376,6 +1379,27 @@ def iso(dt: datetime) -> str:
 
 def parse_iso(text: str) -> datetime:
     return datetime.fromisoformat(text)
+
+
+# Local dates across a time zone change. A row keeps the local date it was written with. A daily limit counts a row for
+# today when it was written under today's date or happened since today began in the zone in force; without a zone change
+# the two are the same rows. Callers run inside the user's zone scope.
+
+def on_day(now: datetime, at: str = "at") -> tuple[str, tuple]:
+    """SQL condition and parameters for "counts for the local day of ``now``", for a table with ``local_date``."""
+    lo, hi = local_day_bounds(now)
+    return f"(local_date = ? OR ({at} >= ? AND {at} < ?))", (to_local(now).date().isoformat(), iso(lo), iso(hi))
+
+
+def counted_day(conn: sqlite3.Connection, now: datetime) -> tuple[datetime, datetime]:
+    """[start, end) of the local day of ``now`` for limits on rows that store only an instant: from local midnight, or
+    from Ruby's first check under today's date when that was earlier (the date began in another zone)."""
+    lo, hi = local_day_bounds(now)
+    first = conn.execute("SELECT min(started_at) FROM ticks WHERE local_date = ?",
+                         (to_local(now).date().isoformat(),)).fetchone()[0]
+    if first is not None and parse_iso(first) < to_utc(lo):
+        lo = to_local(parse_iso(first))
+    return lo, hi
 
 
 def connect(path: Path) -> sqlite3.Connection:
@@ -1710,12 +1734,18 @@ def add_alert(conn: sqlite3.Connection, tag: str, reason: str, now: datetime) ->
                         (str(tag)[:40], str(reason)[:80], iso(now))).lastrowid
 
 
+def _source_drop(source) -> tuple:
+    if source in SNAPSHOT_DROP_BY_SOURCE:
+        return SNAPSHOT_DROP_BY_SOURCE[source]
+    return SNAPSHOT_DROP_BY_SOURCE["notes_obsidian"] if isinstance(source, str) and NOTE_SOURCE.fullmatch(source) else ()
+
+
 def save_snapshot(conn: sqlite3.Connection, tick_id: str, now: datetime, band: str | None, records: list,
                   facts: list) -> None:
     """Persist a judged/gated tick's records for the judgment bench (mail bodies and note text dropped) and prune
     past 14 days."""
     clean = [{k: v for k, v in r.items()
-              if k not in SNAPSHOT_DROP_FIELDS and k not in SNAPSHOT_DROP_BY_SOURCE.get(r.get("source"), ())}
+              if k not in SNAPSHOT_DROP_FIELDS and k not in _source_drop(r.get("source"))}
              for r in records]
     conn.execute("INSERT OR REPLACE INTO tick_snapshots(tick_id, captured_at, band, records, facts) VALUES (?,?,?,?,?)",
                  (tick_id, iso(now), band, json.dumps(clean, sort_keys=True, ensure_ascii=False),
@@ -1739,9 +1769,21 @@ def set_feedback(conn: sqlite3.Connection, offer_id: int, label: str, now: datet
     """The current label for an offer from one source; a changed reaction replaces it (spec §7a)."""
     if label not in FEEDBACK_LABELS:
         raise ValueError(f"unknown feedback label {label!r}")
-    conn.execute("INSERT INTO feedback(offer_id, label, reaction, source, recorded_at) VALUES (?,?,?,?,?) "
-                 "ON CONFLICT(offer_id, source) DO UPDATE SET label = excluded.label, reaction = excluded.reaction, "
-                 "recorded_at = excluded.recorded_at", (offer_id, label, reaction, source, iso(now)))
+    # Keep stable feedback IDs (outcome evidence points to them). A corrected
+    # source can have a smaller ID than another rating in the same UTC second.
+    # Allocate the fractional tie-breaker in the same SQLite write statement,
+    # preserving second-level comparisons with existing UTC window boundaries.
+    second = iso(now)[:19]
+    conn.execute("""
+        INSERT INTO feedback(offer_id, label, reaction, source, recorded_at)
+        SELECT :oid, :label, :reaction, :source, :sec || printf('.%09d+00:00',
+               max(:ns, coalesce(max(CASE WHEN substr(recorded_at,20,1)='.'
+                 THEN CAST(substr(recorded_at,21,9) AS INTEGER) ELSE 0 END)+1,0)))
+        FROM feedback WHERE offer_id=:oid AND substr(recorded_at,1,19)=:sec
+        ON CONFLICT(offer_id, source) DO UPDATE SET label = excluded.label, reaction = excluded.reaction,
+            recorded_at = excluded.recorded_at
+        """, dict(oid=offer_id, label=label, reaction=reaction, source=source,
+                  sec=second, ns=now.microsecond * 1000))
 
 
 def add_feedback(conn: sqlite3.Connection, offer_id: int, label: str, now: datetime,

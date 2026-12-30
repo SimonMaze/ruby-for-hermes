@@ -53,6 +53,7 @@ from pathlib import Path
 from . import __version__, acting, controls, digest, gpulease, intake, judge, judge_tick, paths, patterns, rhythm, rollup, safety
 from .dayplan import driver as dayplan_driver
 from . import planning_boundary, outage, provider_runtime, provider_setup, scan_tick, schedule, sender, snapshot, store
+from . import work_channels
 from . import planning_firewall as firewall
 from . import router as router_mod
 from .collectors import config as collectors_config
@@ -160,33 +161,36 @@ def _elapsed(clock, t_start: float):
 
 
 def _rhythm_step(conn, rec: dict, *, data: Path, cfg: dict, rcfg: dict, ccfg: dict, jcfg: dict, router, now: datetime,
-                 collectors, intake_cfg, transport, holder: str, ttl: int, clock=None) -> None:
-    """S15a: the Daily Rhythm slot due now (``ruby.rhythm``), after the interrupt step, under the same tick lease
-    (renewed for one more router call). Independent of the interrupt slot; never changes the interrupt row's
-    decision; a rhythm bug never fails the tick."""
+                 collectors, intake_cfg, transport, holder: str, ttl: int, clock=None, pending_offer=False,
+                 route=None, task_binding=None) -> None:
+    """Renew the tick lease for rhythm, optionally while a routine offer awaits a live brief."""
     try:
         rttl = int(LEASE_TTL_S + float(rcfg["deadline_s"])
                    + 2 * float(getattr(router, "cfg", {}).get("total_timeout_s", 300)) + 60)
         store.acquire_lease(conn, LEASE_NAME, holder, max(ttl, rttl), now)
         rhythm.maybe_run(conn, rec, data=data, cfg=cfg, rcfg=rcfg, ccfg=ccfg, jcfg=jcfg, router=router, now=now,
                          collectors=collectors, intake_cfg=intake_cfg, transport=transport,
-                         held=lambda: paths.hold_path(data).exists(), clock=clock)
+                         held=lambda: paths.hold_path(data).exists(), clock=clock, pending_offer=pending_offer,
+                         route=route, **({"task_binding": task_binding} if task_binding is not None else {}))
     except Exception:  # noqa: BLE001
         pass
 
 
 def _dayplan_step(conn, rec: dict, *, dpcfg: dict, rcfg: dict, ccfg: dict, jcfg: dict, router, now: datetime,
-                  collectors, holder: str, ttl: int, data: Path, cfg: dict, transport) -> None:
+                  collectors, holder: str, ttl: int, data: Path, cfg: dict, transport, task_binding=None,
+                  channel_binding=None) -> None:
     """S16b/S16c: the Day Driver (``ruby.dayplan``), after the interrupt and rhythm steps, under the same tick lease
     (renewed for one more router call). Shadow sends nothing; live (Ruby in pilot) sends its own ``[D…]`` messages
     under its own caps. Never changes the interrupt row's decision or the rhythm run; a day-plan bug never fails the
-    tick."""
+    tick. #37: ``task_binding`` / ``channel_binding`` are passed on only when given (old callers unchanged)."""
     try:
         dttl = int(LEASE_TTL_S + float(dpcfg["deadline_s"])
                    + 2 * float(getattr(router, "cfg", {}).get("total_timeout_s", 300)) + 60)
         store.acquire_lease(conn, LEASE_NAME, holder, max(ttl, dttl), now)
+        extra = {k: v for k, v in (("task_binding", task_binding), ("channel_binding", channel_binding))
+                 if v is not None}
         dayplan_driver.step(conn, rec, dcfg=dpcfg, rcfg=rcfg, ccfg=ccfg, jcfg=jcfg, router=router, now=now,
-                            collectors=collectors, data=data, cfg=cfg, transport=transport)
+                            collectors=collectors, data=data, cfg=cfg, transport=transport, **extra)
     except Exception:  # noqa: BLE001
         pass
 
@@ -212,7 +216,9 @@ def _places_step(data: Path, ccfg: dict | None, now: datetime, collectors) -> No
     else:
         from .collectors.almanac import make_runner
         alm = ccfg.get("almanac") or {}
-        runner = make_runner(alm.get("app"), alm.get("bridge_dir"), json_dir=alm.get("json_dir"))
+        from .collectors import apple_events
+        runner = apple_events.choose(ccfg, make_runner(alm.get("app"), alm.get("bridge_dir"),
+                                                       json_dir=alm.get("json_dir")))
 
         def fn(sec, at):
             return cal.collect_places(sec, at, almanac=runner)
@@ -238,7 +244,7 @@ def _google_step(data: Path, rcfg: dict, now: datetime) -> None:
 
 
 def _support_step(conn, rec: dict, *, data: Path, cfg: dict, ccfg: dict, dpcfg: dict, collectors, now: datetime,
-                  transport) -> None:
+                  transport, task_binding=None, channel_binding=None) -> None:
     """S18 Max support, after the Day Driver under the same tick lease: verify reset outcomes, send due follow-ups
     (deterministic: never gated on the model or on novelty; every send still passes STOP / quiet / busy / caps /
     validator), then at most one consolidated reset per day. Runs only while Ruby is in pilot AND Max support is
@@ -258,14 +264,19 @@ def _support_step(conn, rec: dict, *, data: Path, cfg: dict, ccfg: dict, dpcfg: 
         except Exception:  # noqa: BLE001
             followups.event(conn, now, "support", "park", "error")
         return
-    try:
-        snap = snapshot.build(ccfg, now, collectors=collectors)
+    try:   # #37: the selected task list (``task_binding``) is read like the legacy collectors
+        if task_binding is None:
+            snap = snapshot.build(ccfg, now, collectors=collectors)
+        else:
+            snap = snapshot.build(ccfg, now, collectors=collectors, task_binding=task_binding)
     except Exception:  # noqa: BLE001 — no snapshot: follow-ups are deferred as busy_unknown below
         snap = {"records": [], "coverage": []}
     label = ((ccfg or {}).get("lane_labels") or {}).get("work") or validate.DEFAULT_LANE_LABEL
     for name, fn in (("observe", lambda: backlog.observe(conn, data=data, snap=snap, now=now)),
                      ("followups", lambda: followups.step(conn, data=data, cfg=cfg, snap=snap, now=now,
-                                                          transport=transport, label=label)),
+                                                          transport=transport, label=label,
+                                                          **({"channel_binding": channel_binding}
+                                                             if channel_binding is not None else {}))),
                      ("reset", lambda: backlog.maybe_reset(conn, data=data, cfg=cfg, dcfg=dpcfg, snap=snap, now=now,
                                                            transport=transport, label=label))):
         try:
@@ -325,8 +336,11 @@ def mission_sync(data: Path, now: datetime) -> dict:
 
 
 def run(now: datetime | None = None, collectors: dict | None = None, scan_router=None, judge_router=None,
-        clock=None, transport=None, host=None) -> dict:
+        clock=None, transport=None, host=None, *, practice_feed=None, preview_judgment=None) -> dict:
     """``host``: the optional trusted in-process ``provider_runtime.RuntimeHost`` (see the module docstring)."""
+    if practice_feed is not None:
+        practice_feed.result = None
+        practice_feed.health = None
     now = now or _now()
     data = paths.data_dir()
     mission_sync(data, now)
@@ -357,6 +371,9 @@ def run(now: datetime | None = None, collectors: dict | None = None, scan_router
         icfg = planning_boundary.gate_intake(firewall.policy_of(ccfg) if ccfg is not None else None, icfg)
         try:   # runtime6: the saved choices against this run's fresh host inventory (never a legacy substitute)
             rt = provider_runtime.resolve(data, host, injected_router=judge_router)
+            if provider_setup.ticktick_present(data):
+                from . import ticktick_setup
+                ccfg = ticktick_setup.attach(data, rt, ccfg, now)
         except provider_setup.SetupError:
             return _held(data, rec, "providers_invalid", now)
         # A disconnect may have published a hold after the first settings read but
@@ -382,13 +399,13 @@ def run(now: datetime | None = None, collectors: dict | None = None, scan_router
     ceff = controls.begin_tick(data, now, rec["tick_id"])
     try:
         return _run_loaded(now, data, rec, cfg, ccfg, dcfg, icfg, rcfg, dpcfg, jcfg, judge_router, collectors,
-                           scan_router, clock, transport, ceff, rt)
+                           scan_router, clock, transport, ceff, rt, practice_feed, preview_judgment)
     finally:
         controls.end_tick()
 
 
 def _run_loaded(now, data, rec, cfg, ccfg, dcfg, icfg, rcfg, dpcfg, jcfg, judge_router, collectors, scan_router,
-                clock, transport, ceff, rt=None) -> dict:
+                clock, transport, ceff, rt=None, practice_feed=None, preview_judgment=None) -> dict:
     rt = rt or provider_runtime.Runtime()
     clock = clock or time.monotonic
     t_start = clock()
@@ -430,6 +447,12 @@ def _run_loaded(now, data, rec, cfg, ccfg, dcfg, icfg, rcfg, dpcfg, jcfg, judge_
                 rec["mode"] = cfg["mode"]
             except Exception:  # noqa: BLE001 — acting never blocks a tick
                 pass
+            try:  # PLAN-R3 T6: prep lookup responses, expiry and fixed-label texts; never the offers table
+                from .prep import collect as prep_collect
+                prep_collect.collect(conn, data, {**cfg, "mode": "shadow"} if rt.messages_fenced else cfg, now,
+                                     transport=transport)
+            except Exception:  # noqa: BLE001 — a prep lookup never blocks a tick
+                pass
             try:  # S13: shipped pattern packs (ruby/packs/*.json) are imported once each, re-validated
                 patterns.ensure_packs(conn, now)
             except Exception:  # noqa: BLE001 — patterns never block a tick
@@ -449,6 +472,35 @@ def _run_loaded(now, data, rec, cfg, ccfg, dcfg, icfg, rcfg, dpcfg, jcfg, judge_
                     _finish(rec, "failed", f"intake:{type(exc).__name__}", "failed", now)
                     store.record_tick(conn, rec)
                     return rec
+            # #38: one composition per surface (task, channel, model reasons); a fixed alert beside a host full-text
+            # route no longer stops the daily messages or day plans on that route
+            fences = {s_: rt.fence(s_) for s_ in provider_runtime.SURFACES}
+            text_route = rt.text_route
+            offer_route = rt.channel_route if rt.channel_route is not None else text_route
+            rhythm_route = rt.relay_route if rt.relay_route is not None else text_route
+            rhythm_enabled = (not fences["rhythm"] and slot is not None and not dnd and jcfg is not None
+                              and rcfg["mode"] != "off")
+            rhythm_attempted = False
+
+            def run_rhythm(at, *, pending_offer=False):
+                nonlocal rhythm_attempted
+                rhythm_attempted = True  # failed slots may retry on a later tick, never twice here
+                _rhythm_step(conn, rec, data=data, cfg=cfg, rcfg=rcfg, ccfg=ccfg, jcfg=jcfg, router=judge_router,
+                             now=at, collectors=collectors, intake_cfg=icfg, transport=transport, holder=holder,
+                             ttl=ttl, clock=clock, pending_offer=pending_offer, route=rhythm_route,
+                             **({"task_binding": rt.task_binding} if rt.task_binding is not None else {}))
+
+            def try_brief():
+                at = now + _elapsed(clock, t_start)
+                try:
+                    due = rhythm.slot_at(at, rcfg)
+                except Exception:  # rhythm scheduling cannot suppress an interrupt
+                    return False
+                if not due or due[0] != "brief":
+                    return False
+                run_rhythm(at, pending_offer=True)
+                return True
+
             if slot is None:
                 _finish(rec, "gated_off_band", "overnight", "silent", now)
             elif dnd:  # Controls v0.1: user DND = no check at all (slot not consumed); sends refused at global_claim
@@ -459,12 +511,25 @@ def _run_loaded(now, data, rec, cfg, ccfg, dcfg, icfg, rcfg, dpcfg, jcfg, judge_
                 _finish(rec, "held", rt.judgment_refusal(cfg["mode"]), "held", now)   # runtime6: never legacy
             elif jcfg is not None:
                 try:
+                    # Only the trusted synthetic harness can supply this capability. No
+                    # import of an optional engine in normal ticks or Controls snapshots.
+                    preview = None
+                    if preview_judgment is not None:
+                        if (cfg["mode"] != "shadow" or rt.saved or isinstance(judge_router, router_mod.Router)
+                                or preview_judgment.fixture is not judge_router or transport is not None
+                                or firewall.policy_of(ccfg) != {"environment": "synthetic", "strict": True, "sources": {}}):
+                            raise ValueError("not synthetic practice")
+                        preview = preview_judgment.start(conn, data, ceff, slot.key,
+                                                         lambda: now + _elapsed(clock, t_start))
                     judge_tick.run(conn, rec, cfg=cfg, ccfg=ccfg, jcfg=jcfg, router=judge_router, now=now,
-                                   collectors=collectors, clock=clock,
+                                   **({"preview": preview} if preview is not None else {}),
+                                   collectors=collectors, clock=clock, tick_start=t_start,
+                                   try_brief=(try_brief if rhythm_enabled and rhythm.effective_mode(rcfg, cfg) == "live"
+                                              else None),
                                    held=lambda: paths.hold_path(data).exists(), data=data, transport=transport,
                                    capture=dcfg["capture_snapshots"], intake_cfg=icfg,
                                    **({"task_binding": rt.task_binding} if rt.task_binding is not None else {}),
-                                   **({"channel_binding": rt.channel_route} if rt.channel_route is not None else {}))
+                                   **({"channel_binding": offer_route} if offer_route is not None else {}))
                 except Exception as exc:  # noqa: BLE001 — a judgment bug must not crash the tick
                     _finish(rec, "failed", f"error:{type(exc).__name__}", "failed", now)
             elif _gpu_lease_held(paths.gpu_lease_path(data), now):
@@ -475,18 +540,47 @@ def _run_loaded(now, data, rec, cfg, ccfg, dcfg, icfg, rcfg, dpcfg, jcfg, judge_
                 _finish(rec, "held", rt.snapshot_refusal(), "held", now)
             else:
                 _snapshot_step(rec, ccfg, now, collectors, rt.task_binding)
-            secondary = not rt.secondary_fenced      # runtime6: not wired to saved choices -> not run with any
-            if secondary and slot is not None and not dnd and jcfg is not None and rcfg["mode"] != "off":
-                _rhythm_step(conn, rec, data=data, cfg=cfg, rcfg=rcfg, ccfg=ccfg, jcfg=jcfg, router=judge_router,
-                             now=now + _elapsed(clock, t_start), collectors=collectors, intake_cfg=icfg,
-                             transport=transport, holder=holder, ttl=ttl, clock=clock)
-            if secondary and slot is not None and not dnd and jcfg is not None and dpcfg["mode"] != "off":
-                _dayplan_step(conn, rec, dpcfg=dpcfg, rcfg=rcfg, ccfg=ccfg, jcfg=jcfg, router=judge_router,
-                              now=now + _elapsed(clock, t_start), collectors=collectors, holder=holder, ttl=ttl,
-                              data=data, cfg=cfg, transport=transport)
-            if secondary and slot is not None and not dnd and ccfg is not None:
-                _support_step(conn, rec, data=data, cfg=cfg, ccfg=ccfg, dpcfg=dpcfg, collectors=collectors,
-                              now=now + _elapsed(clock, t_start), transport=transport)
+            # A trusted in-process practice harness only; never selected by a message or settings.
+            # Run separately from novelty: an unchanged snapshot may have a check due.
+            if (practice_feed is not None and cfg["mode"] == "shadow" and slot and not dnd
+                    and rec["decision"] in ("ran_noop", "gated_silent", "model_silent", "offer", "question")
+                    and firewall.policy_of(ccfg) == {"environment": "synthetic", "strict": True, "sources": {}}):
+                def allowed():
+                    current = controls.effective(data, now)
+                    return (current.source_state in ("absent", "ok") and current.hours_open
+                            and current.digest == ceff.digest and current.source_state == ceff.source_state
+                            and not current.dnd_active and not controls._held(data, now)
+                            and controls._last_stop(data) is None and paths.load_config(data)["mode"] == "shadow"
+                            and firewall.policy_of(collectors_config.load(data)) == firewall.policy_of(ccfg))
+
+                try:
+                    practice_feed.process(conn, now, allowed)
+                except Exception:  # isolate practice failures; never log source content
+                    practice_feed.result = None
+            if rhythm_enabled and not rhythm_attempted:
+                run_rhythm(now + _elapsed(clock, t_start))
+            # the frozen plumbing keywords, passed only when given (old injected steps and doubles keep working); the
+            # host full-text route also reaches Live / send_support through this scope (followups.step has no keyword)
+            bindings = {k: v for k, v in (("task_binding", rt.task_binding), ("channel_binding", text_route))
+                        if v is not None}
+            with work_channels.scoped(text_route):
+                if (not fences["dayplan"] and slot is not None and not dnd and jcfg is not None
+                        and dpcfg["mode"] != "off"):
+                    _dayplan_step(conn, rec, dpcfg=dpcfg, rcfg=rcfg, ccfg=ccfg, jcfg=jcfg, router=judge_router,
+                                  now=now + _elapsed(clock, t_start), collectors=collectors, holder=holder, ttl=ttl,
+                                  data=data, cfg=cfg, transport=transport, **bindings)
+                if not fences["support"] and slot is not None and not dnd and ccfg is not None:
+                    _support_step(conn, rec, data=data, cfg=cfg, ccfg=ccfg, dpcfg=dpcfg, collectors=collectors,
+                                  now=now + _elapsed(clock, t_start), transport=transport, **bindings)
+            if slot is not None and not dnd and jcfg is not None:
+                try:  # issue #27: at most one overnight idea a day, opt-in; last, so everything else goes first
+                    from . import prep_offers
+                    rec["prep_offer"] = prep_offers.step(
+                        conn, rec, data=data, cfg=cfg, ccfg=ccfg, jcfg=jcfg, collectors=collectors, transport=transport,
+                        cur=lambda: now + _elapsed(clock, t_start), channel_binding=rt.channel_route,
+                        task_binding=rt.task_binding)
+                except Exception as exc:  # noqa: BLE001 — an idea never fails a tick
+                    rec["prep_offer"] = f"error:{type(exc).__name__}"
             if slot is not None and ccfg is not None:
                 try:  # R6 r4: the place denylist (WORK calendar places beyond the snapshot window); never fails a tick
                     _places_step(data, ccfg, now + _elapsed(clock, t_start), collectors)
@@ -500,6 +594,19 @@ def _run_loaded(now, data, rec, cfg, ccfg, dcfg, icfg, rcfg, dpcfg, jcfg, judge_
             planning_gaps.step(conn, rec, data=data, ccfg=ccfg, now=now)
             if slot is not None and not dnd:  # Beta 4: opt-in Google companion; never changes or stores into rec
                 _google_step(data, rcfg, now + _elapsed(clock, t_start))
+            if slot is not None and not dnd:  # Beta 15+: opt-in autonomy loop (no-op when all toggles are off)
+                try:
+                    from . import autonomy_loop, autonomy_mode
+                    snap_records = None
+                    if ccfg is not None and autonomy_mode.load(data)["opportunity_scans"] == "on":
+                        try:
+                            snap_obj = snapshot.build(ccfg, now + _elapsed(clock, t_start), collectors=collectors)
+                            snap_records = snap_obj.get("records")
+                        except Exception:  # noqa: BLE001
+                            snap_records = None
+                    autonomy_loop.tick_step(data, records=snap_records, now=now + _elapsed(clock, t_start))
+                except Exception:  # noqa: BLE001 — never fails a tick
+                    pass
         finally:
             store.release_lease(conn, LEASE_NAME, holder)
         # S3: the session scan has its own cadence and lease; it never changes or fails the tick row.

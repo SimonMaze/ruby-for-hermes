@@ -18,6 +18,7 @@ from pathlib import Path
 
 import pytest
 
+from child_env import child_env, script_exe
 from conftest import REPO
 
 AGENT = Path(os.environ.get("HERMES_AGENT_DIR", Path.home() / ".hermes" / "hermes-agent"))
@@ -47,7 +48,7 @@ def _env(tmp_path: Path, profile: Path, **extra) -> dict:
            "HERMES_HOME": str(profile), "PYTHONDONTWRITEBYTECODE": "1", "RUBY_NO_NETWORK": "1",
            "HERMES_DISABLE_LAZY_INSTALLS": "1"}
     env.update(extra)
-    return env
+    return child_env(env)
 
 
 def _py(tmp_path: Path, profile: Path, code: str, *, path: list, **extra) -> subprocess.CompletedProcess:
@@ -203,13 +204,11 @@ def test_nothing_saved_is_standalone_and_never_imports_hermes(tmp_path):
 
 # ---------------------------------------------------------------- the scheduled entry, end to end
 
-FAKE_HERMES = "#!/bin/sh\nexit 0\n"   # rubyctl's plugin enable/disable step only; never the real CLI
+FAKE_HERMES = f"#!{sys.executable}\nraise SystemExit(0)\n"   # rubyctl's plugin enable/disable step only; never the real CLI
 
 
 def _install(tmp_path: Path, root: Path) -> str:
-    exe = tmp_path / "fake-hermes"
-    exe.write_text(FAKE_HERMES)
-    exe.chmod(0o755)
+    exe = script_exe(tmp_path / "fake-hermes", FAKE_HERMES)
     env = _env(tmp_path, root / "profiles" / "ruby", RUBY_HERMES_BIN=str(exe), HERMES_AGENT_DIR=str(AGENT))
     env.pop("HERMES_HOME")
     r = subprocess.run([sys.executable, str(REPO / "rubyctl.py"), "install", "--hermes-home", str(root)],
@@ -271,7 +270,8 @@ def test_scheduled_tick_reads_saved_kanban_choice_through_hermes_cron(tmp_path):
     assert saved == "selected"
 
     # The scheduled entry: Hermes' cron runner spawns the installed ruby_tick.py; nothing here passes a host.
-    run = _json(_py(tmp_path, profile, f"JOB = {job!r}\n" + textwrap.dedent(RUN_JOB), path=[AGENT]))
+    run = _json(_py(tmp_path, profile, f"JOB = {job!r}\n" + textwrap.dedent(RUN_JOB), path=[AGENT],
+                    RUBY_NOW="2026-12-15T10:00:00-05:00"))
     assert run == {"ok": True, "final": "[SILENT]", "err": None}
     first = _last_tick(ws)
     srcs = first["coverage"]["sources"]
@@ -283,7 +283,8 @@ def test_scheduled_tick_reads_saved_kanban_choice_through_hermes_cron(tmp_path):
 
     # Revoked in Hermes: the Kanban toolset is turned off; the next scheduled tick refuses, nothing substitutes.
     _toolsets(profile, False)
-    run = _json(_py(tmp_path, profile, f"JOB = {job!r}\n" + textwrap.dedent(RUN_JOB), path=[AGENT]))
+    run = _json(_py(tmp_path, profile, f"JOB = {job!r}\n" + textwrap.dedent(RUN_JOB), path=[AGENT],
+                    RUBY_NOW="2026-12-15T10:30:00-05:00"))
     assert run["ok"] is True and run["final"] == "[SILENT]"
     second = _last_tick(ws)
     assert second["rows"] == first["rows"] + 1
@@ -298,7 +299,8 @@ def test_scheduled_tick_reads_saved_kanban_choice_through_hermes_cron(tmp_path):
         from ruby import provider_setup
         print(json.dumps(provider_setup.disconnect(Path(os.environ["HERMES_HOME"]) / "workspace", "all") is not None))
     """, path=[scripts])) is True
-    run = _json(_py(tmp_path, profile, f"JOB = {job!r}\n" + textwrap.dedent(RUN_JOB), path=[AGENT]))
+    run = _json(_py(tmp_path, profile, f"JOB = {job!r}\n" + textwrap.dedent(RUN_JOB), path=[AGENT],
+                    RUBY_NOW="2026-12-15T11:00:00-05:00"))
     assert run["ok"] is True
     third = _last_tick(ws)
     assert third["rows"] == second["rows"] + 1 and not third["reason"].startswith("provider:")

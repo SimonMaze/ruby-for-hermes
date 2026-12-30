@@ -1,4 +1,4 @@
-# Dependencies, third-party material and provenance (Ruby for Hermes, macOS beta and Windows practice preview v0.1.0-beta.5)
+# Dependencies, third-party material and provenance (Ruby for Hermes Beta 15.5 source preview: beta on macOS and Linux, practice preview on Windows)
 
 Status: prepared from an offline, read-only inspection of this tree. It is not legal advice. Licence values come from
 the locally installed package metadata of one host. Ruby does not pin those versions, and nothing here was checked
@@ -18,7 +18,7 @@ online. Values marked (*) come from general knowledge and still need confirmatio
 
 | Component | Used by | Declared licence | Notes |
 |---|---|---|---|
-| Hermes Agent | core, controls | MIT ("Copyright (c) 2025 Nous Research", installed `LICENSE`) | Imported at run time: `hermes_constants`, `cron`, `pm`. Tests and harness also import `hermes_cli`. The desktop host supplies `@hermes/plugin-sdk`, `react` and `react/jsx-runtime` to `controls/desktop/plugin.js`. |
+| Hermes Agent | core, controls | MIT ("Copyright (c) 2025 Nous Research", installed `LICENSE`) | Imported at run time: `hermes_constants`, `cron`, `pm`; and `hermes_cli`, `agent`, `gateway` and `tools` for the in-process host binding, native delivery targets, web look-ups and the optional TickTick connection. Tests and harness also import `hermes_cli`. The desktop host supplies `@hermes/plugin-sdk`, `react` and `react/jsx-runtime` to `controls/desktop/plugin.js`. |
 | Python >= 3.11 | core, controls | PSF-2.0 (*) | Otherwise only the standard library. |
 | macOS | collectors, sender | proprietary (*) | `osascript`, `osacompile`, `/usr/bin/open`. |
 
@@ -26,14 +26,25 @@ online. Values marked (*) come from general knowledge and still need confirmatio
 
 | Package | Observed version | Declared licence | Where | Required? |
 |---|---|---|---|---|
-| PyYAML | 6.0.3 | MIT | `core/ruby/asks.py`, `core/ruby/questions.py`, `core/rubyctl.py` | Yes, for asks and the CLI |
+| PyYAML | 6.0.3 | MIT | `core/ruby/asks.py`, `core/ruby/questions.py`, `core/rubyctl.py`, `core/ruby/ticktick_mcp.py` | No: `ruamel.yaml` is used when it is missing |
+| ruamel.yaml | 0.18.17 | MIT | `core/ruby/yamlcompat.py` | Yes, when PyYAML is missing |
+| mcp | 2.0.0 | MIT | `core/ruby/ticktick_mcp.py`, `core/ruby/collectors/notes_mcp.py` | Only for the optional TickTick, Notion and Evernote connections |
+| httpx2 | 2.7.0 | BSD-3-Clause | `core/ruby/ticktick_mcp.py`, `core/ruby/collectors/notes_mcp.py` | Only for the optional TickTick, Notion and Evernote connections |
+| cryptography | 50.0.0 | Apache-2.0 OR BSD-3-Clause | `core/ruby/collectors/notes_keep_workspace.py` (its worker process only) | Only for the optional Google Keep for Workspace reader, to sign its Google sign-in request; without it that read fails `signing_unavailable` |
 | psutil | 7.2.2 | BSD-3-Clause | `core/ruby/ideas.py` | Optional (ImportError fallback) |
 | FastAPI | 0.133.1 | MIT | `controls/dashboard/plugin_api.py` | Yes, for the controls backend |
 | Starlette | 1.3.1 | BSD-3-Clause | `controls/dashboard/plugin_api.py` | Yes, for the controls backend |
 | Uvicorn | 0.41.0 | BSD-3-Clause | `controls/scripts/harness/serve.py` | Development harness only |
 | pytest | 9.1.1 | MIT | tests | Tests only |
 
-The CLI, asks and the Telegram configuration fallback use PyYAML from Hermes. See `core/README.md`.
+The CLI, asks and the Telegram configuration fallback use PyYAML or `ruamel.yaml` from Hermes. The optional TickTick, Notion and
+Evernote connections run Hermes' own MCP client (`mcp`, `httpx2`) under Hermes' Python. See `core/README.md`.
+
+The web-lookup worker (`ruby-prep` profile) uses no web package of its own. It calls Hermes' own `web_search_tool`
+and `web_extract_tool` (`tools/web_tools.py` in Hermes),
+imported lazily inside the two real adapter methods (`core/ruby/prep/adapters.py` `HermesSearch`, `HermesPages`), so
+Ruby and the worker module import without Hermes. Which provider packages those tools load is decided by Hermes and by
+the providers you configured for the `ruby-prep` profile. No test calls them: every test uses fakes in their place.
 
 ## 3. JavaScript (not distributed; resolved read-only from the host Desktop install at test time)
 
@@ -64,16 +75,18 @@ shipped. `controls/dashboard/manifest.json` names the host icon `SlidersHorizont
 | Telegram Bot API | `https://api.telegram.org` | `core/ruby/sender.py` | Telegram API terms |
 | Todoist API | `https://api.todoist.com/api/v1/`, `/rest/v2/` | `core/ruby/collectors/todoist.py`, `core/ruby/hands/todoist.py` | Todoist API terms |
 | Open-Meteo | `https://api.open-meteo.com/v1/forecast` | `core/ruby/collectors/weather.py` | Data licence, attribution, non-commercial limits (*) |
+| Google OAuth token service and Google Keep API | `https://oauth2.googleapis.com/token`, `https://keep.googleapis.com/v1/notes` | `core/ruby/collectors/notes_keep_workspace.py` (optional; signs with the `cryptography` package from Hermes' own environment, nothing installed) | Google APIs Terms of Service; the Workspace administrator's authorization |
 | Nominatim (OpenStreetMap) | `https://nominatim.openstreetmap.org/search` | `core/ruby/collectors/travel.py` | ODbL attribution and the usage policy (*). The User-Agent `Ruby-heartbeat/0.2 (local, read-only)` (`core/ruby/collectors/http.py:8`) has no contact detail. |
 | OSRM public demo server | `https://router.project-osrm.org/route/v1` | `core/ruby/collectors/travel.py` | Demo-server terms (*). `core/config/collectors.example.json:15` enables it by default. |
 | OpenAI-compatible model endpoints | user-configured | `core/ruby/router.py` | Each provider's terms |
+| The web search and page-text providers you configured for the `ruby-prep` profile in Hermes (`web.search_backend`, `web.extract_backend`, `web.backend`) | chosen by you in Hermes, none in Ruby's code | `core/ruby/prep/adapters.py` through Hermes' `web_search_tool` / `web_extract_tool` (optional `ruby-prep` worker) | The chosen providers' terms and pricing |
 
 ## 6. Optional local data sources (interoperability only; no code copied)
 
 These sources are optional: Obsidian-style Markdown vaults, Apple Notes (through automation), an optional
 Mnemosyne-style memory database (read by schema), and an optional calendar and reminders bridge app (`almanac` config
-key, 25 files). The bridge is a separate, non-public companion app. It is not distributed, and its terms are not
-recorded here.
+key, 25 files). The bridge is a separate companion app with its own public repository
+(https://github.com/AtlasOmnia/almanac). It is not distributed with Ruby; its terms are in that repository.
 
 ## 7. First-party code shared with other projects
 

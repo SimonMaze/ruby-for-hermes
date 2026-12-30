@@ -48,7 +48,7 @@ from . import checkin_style as CS
 from . import hours as H
 from . import intensity as I
 from . import support_budget as sb
-from . import win_io
+from . import hold_lock, win_io
 from .schedule import BANDS, TZ, TZ_NAME, band_at, slot_at, to_local, to_utc
 
 SCHEMA = "ruby-controls/v1"
@@ -1122,14 +1122,15 @@ def control(data: Path, action: str, *, now: datetime, hours: int | None = None)
     source = {"chat_id": "ui", "message_id": "0", "user_id": "ui"}
     stop_id = expires = None
     if action == "resume":
-        outcome = lift_user_hold(data)
+        outcome = lift_user_hold(data, now=now)
     else:
         expires = (now + timedelta(hours=1) if action == "pause_1h" else now + timedelta(hours=hours)
                    if action == "pause" else stop_today_end(data, now))
-        ok = write_ui_hold(data, command=action, now=now, expires_at=expires)
-        outcome = "hold_set" if ok else "hold_kept"
-        if action == "stop_today":
-            stop_id = phone.write_stop(data, command="stop_today", now=now, source=source, by="ui")
+        with hold_lock.locked(data):
+            ok = write_ui_hold(data, command=action, now=now, expires_at=expires)
+            outcome = "hold_set" if ok else "hold_kept"
+            if action == "stop_today":
+                stop_id = phone.write_stop(data, command="stop_today", now=now, source=source, by="ui")
     conn = store.open_existing(data)
     try:
         if conn is not None:
@@ -1166,36 +1167,28 @@ def _kept_stop(prev, now: datetime) -> dict | None:
 
 
 def write_ui_hold(data: Path, *, command: str, now: datetime, expires_at: datetime | None) -> bool:
-    from . import paths, phone
+    from . import phone
     from .hands import authority
-    prev = phone.read_hold(data)
-    if prev == "other":
-        return False
-    doc = {"v": 1, "by": "ui", "command": command, "set_at": now.isoformat(timespec="seconds"),
-           "expires_at": expires_at.isoformat(timespec="seconds") if expires_at else None,
-           "source": {"chat_id": "ui", "message_id": "0", "user_id": "ui"}}
-    keep = _kept_stop(prev, now) if command in UI_PAUSES else None
-    if keep is not None:          # R6: the pause records the stronger stop it replaced (the dream keeps holding; when
-        doc["keeps"] = keep       # the pause runs out, the tick puts that stop back: phone.expire_hold)
-    if command in UI_PAUSES and isinstance(prev, dict) and prev.get("by") == "ui" and prev.get("command") in UI_PAUSES \
-            and not authority.phone_hold_expired(prev, now):
-        doc["since"] = prev.get("since") or prev.get("set_at")   # R6 r2: a pause over a pause keeps the first start
-    phone._atomic_write(paths.hold_path(Path(data)), json.dumps(doc, sort_keys=True))
-    return True
+    with hold_lock.writing(data):
+        prev = phone.read_hold(data)
+        if prev == "other":
+            return False
+        doc = {"v": 1, "by": "ui", "command": command, "set_at": now.isoformat(timespec="seconds"),
+               "expires_at": expires_at.isoformat(timespec="seconds") if expires_at else None,
+               "source": {"chat_id": "ui", "message_id": "0", "user_id": "ui"}}
+        keep = _kept_stop(prev, now) if command in UI_PAUSES else None
+        if keep is not None:          # R6: the pause records the stronger stop it replaced (the dream keeps holding; when
+            doc["keeps"] = keep       # the pause runs out, the tick puts that stop back: phone.expire_hold)
+        if command in UI_PAUSES and isinstance(prev, dict) and prev.get("by") == "ui" and prev.get("command") in UI_PAUSES \
+                and not authority.phone_hold_expired(prev, now):
+            doc["since"] = prev.get("since") or prev.get("set_at")   # R6 r2: a pause over a pause keeps the first start
+        phone._write_user_hold(data, doc, now)
+        return True
 
 
-def lift_user_hold(data: Path) -> str:
-    from . import paths, phone
-    h = phone.read_hold(data)
-    if h is None:
-        return "none"
-    if h == "other":
-        return "refused"
-    try:
-        os.unlink(paths.hold_path(Path(data)))
-    except FileNotFoundError:
-        pass
-    return "lifted"
+def lift_user_hold(data: Path, *, now: datetime | None = None) -> str:
+    from . import phone
+    return phone.lift_phone_hold(data, now=now)
 
 
 # ---------- status (read-only, for the UI) ----------
@@ -1385,7 +1378,8 @@ def limits_view(data: Path, eff: Effective, now: datetime, counters: dict) -> di
     lim.update(mode=cfg.get("mode"), hard_ceiling=dict(sb.HARD_CEILING),
                global_budget={"source": "controls" if caps.controls_authoritative(eff) else "installed",
                               "day_cap": counters.get("day_cap"), "hour_cap": counters.get("hour_cap"),
-                              "reserve": caps.reserve_for(counters.get("day_cap"))
+                              "reserve": max(0, caps.reserve_for(counters.get("day_cap"))
+                                             - caps.urgent_for(counters.get("day_cap"), eff.max_on))
                               if caps.controls_authoritative(eff) else 0,
                               "counted_today": counters.get("counted_today"),
                               "counted_hour": counters.get("counted_hour")})
@@ -1510,6 +1504,25 @@ def with_schedule(saved: dict | None, schedule: dict | None, now: datetime) -> d
 
 # ---------- Controls v4 (contract docs/design/controls-contract-v4.md) ----------
 
+# PLAN-R3 T8: what each level does besides its numbers, in plain words (``describe_v4()["level_does"]``). Text only:
+# nothing reads it to decide. Sources: judge rules ruby/prompt.py (TEMPLATE_LEVELS, LEVEL_TEXT; quiet keeps the base
+# rules), questions a day ruby/questions.py (LEVEL_DAILY_MAX), day suggestions ruby/judge_tick.py (_suggest), what is
+# a reason to ask at Max ruby/wake.py (real_change). Doubtful settings decide with Quiet's rules (level_of).
+# Spacing: ruby/judge_tick.py (JUDGE_SPACING, live only; practice mode is not spaced). Time-critical: ruby/wake.py.
+_LIVE_SPACING = (" When Ruby is live, its own suggestions and questions are at least an hour apart unless an event "
+                 "starts within the hour or it is time to leave.")
+LEVEL_DOES = {
+    "quiet": "Ruby's original rules: a message only when something is time-sensitive or needs a decision today. "
+             "At most 1 question a day." + _LIVE_SPACING,
+    "balanced": "A message when something clearly needs you soon. At most 1 question a day." + _LIVE_SPACING,
+    "active": "Looks a few days ahead and sends a message when one would clearly help. At most 2 questions a day. "
+              "May suggest a new day for a Todoist task while Todoist changes are at ask." + _LIVE_SPACING,
+    "close": "Tries to move one open item forward on most checks. At most 3 questions a day. May suggest a new day "
+             "for a Todoist task while Todoist changes are at ask." + _LIVE_SPACING,
+    "max": "Looks for the most useful thing to ask about or offer whenever there is a real reason. At most 3 questions a "
+           "day. May suggest a new day for a Todoist task while Todoist changes are at ask." + _LIVE_SPACING,
+}
+
 def level_table() -> dict:
     """Numbers behind each slider stop (all from Ruby; the page never hard-codes them)."""
     out = {}
@@ -1539,7 +1552,8 @@ def describe_v4() -> dict:
                            "schedule", "default"],
             "behavior_schema": sb.BEHAVIOR_SCHEMA, "downgrade_guard": True,
             # optional follow_through.check_in_style (absent = default, adaptive); wording of completion checks only
-            "check_in_styles": list(CHECK_IN_STYLES), "check_in_style_default": CS.DEFAULT}
+            "check_in_styles": list(CHECK_IN_STYLES), "check_in_style_default": CS.DEFAULT,
+            "level_does": dict(LEVEL_DOES)}   # PLAN-R3 T8: plain-language text per level (display only)
 
 
 def config_conflicts(data: Path, hrs: dict) -> list:

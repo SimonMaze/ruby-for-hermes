@@ -26,8 +26,10 @@ import os
 import re
 import secrets
 import stat
+import sys
 from datetime import datetime, time, timedelta, timezone
 from pathlib import Path
+from time import sleep as _sleep
 
 CONTRACT = "ruby-grants/v1"
 GRANT_KEYS = frozenset({"grant_id", "request_id", "action_type", "params_sha256", "issued_at", "expires_at",
@@ -272,6 +274,8 @@ _W_CREATE_NEW, _W_OPEN_EXISTING, _W_OPEN_ALWAYS = 1, 3, 4
 _W_NORMAL, _W_DIRECTORY, _W_REPARSE_POINT = 0x80, 0x10, 0x400
 _W_OPEN_REPARSE_POINT, _W_FILE_TYPE_DISK, _W_ATTRIBUTE_TAG_INFO = 0x00200000, 1, 9
 _W_ABSENT_OR_EXISTS = frozenset({2, 3, 80, 183})          # FILE/PATH_NOT_FOUND, FILE_EXISTS, ALREADY_EXISTS
+_W_REPLACE_BUSY = frozenset({5, 32, 33})                  # ACCESS_DENIED, SHARING_ / LOCK_VIOLATION
+_W_REPLACE_RETRY_DELAYS = (0.01, 0.02, 0.05, 0.1, 0.15, 0.25, 0.25)   # as ruby.win_io: 0.83 s of waiting at most
 
 
 def _unsafe_path(path) -> OSError:
@@ -328,6 +332,20 @@ def open_nofollow(path, flags: int, mode: int = 0o600) -> int:
     if not _WINDOWS:
         return os.open(path, flags | os.O_NOFOLLOW, mode)
     return _win_open_nofollow(path, flags)
+
+
+def replace(src, dst) -> None:
+    """``os.replace``, retried on Windows for a bounded time while another process holds either file open; then the
+    last error is raised and both files are as they were. POSIX errors carry no ``winerror`` and are raised at once.
+    ``ruby.win_io.replace`` for code that runs without Ruby's sources."""
+    for delay in (*_W_REPLACE_RETRY_DELAYS, None):
+        try:
+            os.replace(src, dst)
+            return
+        except OSError as exc:
+            if delay is None or getattr(exc, "winerror", None) not in _W_REPLACE_BUSY:
+                raise
+        _sleep(delay)
 
 
 def _read_small(path: Path, limit=4096) -> str | None:
@@ -481,9 +499,72 @@ def consume(root, path: Path) -> bool:
     return True
 
 
-def authorize(root, doc: dict, now: datetime, *, source_cfg, stop) -> tuple[bool, str]:
-    """Find, validate and consume the one grant for ``doc``. ``(True, "ok")`` exactly once per grant."""
-    return _authorize(root, doc, now, source_cfg=source_cfg, stop=stop, expect=None)
+_MACOS_WRITE = (2, 4, 5, 6, 8, 10, 12, 13)     # as permissions.DARWIN_WRITE_RIGHTS: add, delete, append, change rights
+
+
+def _acl_lets_others_write(path) -> bool:
+    """macOS: an access list on the folder ``path`` allows anyone a write-type right (mode bits do not show it).
+    Deny entries only take access away. Raises ``OSError`` when the list cannot be read."""
+    if sys.platform != "darwin":
+        return False
+    import ctypes
+    lib, vp = ctypes.CDLL(None, use_errno=True), ctypes.c_void_p
+    lib.acl_get_fd_np.restype, lib.acl_get_fd_np.argtypes = vp, (ctypes.c_int, ctypes.c_int)
+    lib.acl_get_entry.argtypes = (vp, ctypes.c_int, ctypes.POINTER(vp))
+    lib.acl_get_tag_type.argtypes = (vp, ctypes.POINTER(ctypes.c_int))
+    lib.acl_get_permset.argtypes = (vp, ctypes.POINTER(vp))
+    lib.acl_get_perm_np.argtypes, lib.acl_free.argtypes = (vp, ctypes.c_int), (vp,)
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        acl = lib.acl_get_fd_np(fd, 0x100)                      # ACL_TYPE_EXTENDED
+        if not acl:
+            if ctypes.get_errno() in (errno.ENOENT, errno.ENOTSUP, errno.EOPNOTSUPP):
+                return False
+            raise OSError(ctypes.get_errno(), "access list unreadable")
+        try:
+            entry, tag, perms, which = vp(), ctypes.c_int(0), vp(), 0
+            while lib.acl_get_entry(acl, which, ctypes.byref(entry)) == 0:
+                which = -1                                      # ACL_NEXT_ENTRY
+                if lib.acl_get_tag_type(entry, ctypes.byref(tag)) or lib.acl_get_permset(entry, ctypes.byref(perms)):
+                    raise OSError(errno.EIO, "access list unreadable")
+                if tag.value != 2 and any(lib.acl_get_perm_np(perms, 1 << bit) for bit in _MACOS_WRITE):
+                    return True                                 # 2 = a deny entry; anything else may allow
+            return False
+        finally:
+            lib.acl_free(acl)
+    finally:
+        os.close(fd)
+
+
+def shared_folder_unsafe(data) -> bool:
+    """True when the Hermes folder around this installed profile (``<home>/profiles/<name>/workspace``), its
+    ``profiles`` or its ``state`` is not a real folder of this user that nobody else can modify (owner, mode bits,
+    macOS access list): the rule ``handsctl reminders on`` applies with ``ruby.missions.permissions``, read here
+    because the isolated executor has no other Ruby module. Another layout has no shared folders. Reads only."""
+    if os.name != "posix":
+        return False
+    profiles = Path(data).absolute().parent.parent
+    if profiles.name != "profiles":
+        return False
+    home = profiles.parent
+    for path in (home, profiles, home / "state"):
+        try:
+            info = path.lstat()
+            if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022
+                    or _acl_lets_others_write(path)):
+                return True
+        except FileNotFoundError:
+            if path.name != "state":
+                return True
+        except OSError:
+            return True
+    return False
+
+
+def authorize(root, doc: dict, now: datetime, *, source_cfg, stop, seen: dict | None = None) -> tuple[bool, str]:
+    """Find, validate and consume the one grant for ``doc``. ``(True, "ok")`` exactly once per grant. ``seen``
+    receives the consumed grant's ``expires_at``."""
+    return _authorize(root, doc, now, source_cfg=source_cfg, stop=stop, expect=None, seen=seen)
 
 
 def authorize_bound(root, doc: dict, now: datetime, *, source_cfg, stop, grant_id: str,
@@ -494,7 +575,7 @@ def authorize_bound(root, doc: dict, now: datetime, *, source_cfg, stop, grant_i
     return _authorize(root, doc, now, source_cfg=source_cfg, stop=stop, expect=(grant_id, source))
 
 
-def _authorize(root, doc, now, *, source_cfg, stop, expect) -> tuple[bool, str]:
+def _authorize(root, doc, now, *, source_cfg, stop, expect, seen=None) -> tuple[bool, str]:
     directory = Path(root) / "grants"
     if not _real_dir(directory):
         return False, "no_grant"
@@ -516,6 +597,8 @@ def _authorize(root, doc, now, *, source_cfg, stop, expect) -> tuple[bool, str]:
         return False, "grant:used"
     if not consume(root, path):
         return False, "grant:used"
+    if seen is not None:
+        seen["expires_at"] = grant["expires_at"]
     return True, "ok"
 
 
@@ -614,7 +697,7 @@ def void_grants(root) -> int:
         if name.startswith(".") or not name.endswith(".json"):
             continue
         try:
-            os.replace(directory / name, target / name)
+            replace(directory / name, target / name)
             n += 1
         except OSError:
             continue

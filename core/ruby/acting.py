@@ -21,16 +21,18 @@ Levels, per allowlisted action type (``ruby.hands.protocol.ALLOWLIST``):
   evidence is external (``taint``: mail / web / notes / unknown) is capped at ``ask`` and can never be created at
   ``act``.
 - The effective level is ``practice`` whenever Ruby is in shadow mode or under HOLD.
+- PLAN-R3 T3 (J11, RC10): on the judge path ``act`` is handled as ``ask`` (:func:`judge_level`): the offer goes out
+  with its reply line and a tick enqueues no request; only the authenticated reply can.
 - Level-ups only through ``rubyctl level set <type> <level>`` (who/when recorded in ``action_levels`` +
   ``level_history``), one step at a time, and only when eligible (:data:`ELIGIBILITY`) unless ``--override``.
 - Automatic level-down (:func:`check_level_down`, every tick): undo rate > 25 % over >= 8 acted proposals at the current
   level -> down one (``auto:undo_rate``). Any never-list / WORK-lane violation (:func:`violation`) -> every type to
   practice + ``safety.stop("hands_violation")`` (HOLD + shadow).
 
-Undo: ``rubyctl hands undo <token>``, a reply "undo" to the offer/report message, or a ↩️ reaction on it, within 24 h,
-queues ``hands.undo``; hands re-checks drift before restoring. An undo never relabels the message and is never reported
-with another text. Counts only leave this module (:func:`summary`); proposals keep task ids, fingerprints and dates,
-never task text.
+Undo: ``rubyctl hands undo <token>``, a reply "undo" to the offer/report message or to the "doing it now" confirmation
+(:data:`_CONFIRMATIONS`), or a ↩️ reaction on the offer/report, within 24 h, queues ``hands.undo``; hands re-checks
+drift before restoring. An undo never relabels the message and is never reported with another text. Counts only leave
+this module (:func:`summary`); proposals keep task ids, fingerprints and dates, never task text.
 """
 from __future__ import annotations
 
@@ -246,9 +248,16 @@ def violation(conn, data: Path, code: str, now: datetime) -> dict:
 
 def budget_used(conn, action_type: str, now: datetime) -> dict:
     """Today's (local day) proposals and their task count for one type — the brain-side budget input."""
+    today, params = store.on_day(now, "created_at")
     row = conn.execute("SELECT count(*) n, coalesce(sum(task_count), 0) t FROM proposals WHERE action_type = ? "
-                       "AND local_date = ?", (action_type, to_local(now).date().isoformat())).fetchone()
+                       f"AND {today}", (action_type, *params)).fetchone()
     return {"requests": int(row["n"]), "tasks": int(row["t"])}
+
+
+def judge_level(level: str) -> str:
+    """PLAN-R3 T3 (J11, RC10): the level a judge-path proposal is offered at. ``act`` is handled as ``ask`` in this
+    build, so a judged offer never makes a request before the user's authenticated reply."""
+    return "ask" if level == "act" else level
 
 
 def check_proposed(conn, pa, *, refs: dict, item: dict, cfg: dict, data: Path, now: datetime) -> actions.Checked:
@@ -524,12 +533,49 @@ APPLY_CONFIRM = {
     "blocked": "Not done: the action could not be queued.",
     "violation": "Not done.",
 }
+# "undo" while Hands has not answered (or its answer is not collected yet): nothing is cancelled and nothing is undone
+UNDO_EARLY = "Not undone: this change isn't confirmed yet. When my \"Applied\" message arrives, reply undo to that."
+# PLAN-R3 T5: a reschedule offer (a day suggestion rides on one) expires when its day passes or the task changed
+APPLY_STALE = {
+    "day_passed": "Not done: that day has already passed, so nothing in Todoist changed.",
+    "item_changed": "Not done: the task changed since I offered this, so nothing in Todoist changed.",
+}
+
+
+def stale(conn, row, now: datetime) -> str | None:
+    """PLAN-R3 T5: why an offered ``todoist.reschedule`` proposal may no longer be applied, or None. The plan holds
+    the day (a day suggestion is stored as that proposal, unmarked): ``day_passed`` once a planned day is before the
+    user's local today; ``item_changed`` when the newest tick snapshot taken after the proposal that shows a planned
+    task has another fingerprint than the one it was offered on. A task absent from later snapshots proves nothing
+    here (Hands re-checks the fingerprint before any write)."""
+    if row["action_type"] != "todoist.reschedule":
+        return None
+    try:
+        plan = json.loads(row["plan"])
+    except (TypeError, ValueError):
+        return "item_changed"
+    today = to_local(now).date().isoformat()
+    if any(str(t.get("due_date") or "") < today for t in plan):
+        return "day_passed"
+    for t in plan:
+        ref = f"todoist:{t['id']}"
+        for snap in conn.execute("SELECT records FROM tick_snapshots WHERE captured_at > ? AND records LIKE ? "
+                                 "ORDER BY captured_at DESC", (row["created_at"], f'%"{ref}"%')):
+            seen = next((r.get("fp") for r in json.loads(snap["records"])
+                         if isinstance(r, dict) and r.get("ref") == ref), None)
+            if seen is not None:
+                if seen != t["seen"]:
+                    return "item_changed"
+                break
+    return None
 
 
 def apply_by_message(conn, chat_id, message_id, now: datetime, source: dict | None) -> dict | None:
     """S17: a reply ``go`` / ``do it`` to the message of an ask-level offer applies exactly that proposal with the
     user's grant (``source`` from the authenticated update). ``None`` = nothing to apply (not an open ask offer, no
-    usable source, outside the 24 h window or from before the last STOP)."""
+    usable source, outside the 24 h window or from before the last STOP). PLAN-R3 T5: a stale reschedule offer
+    (:func:`stale`) is set ``expired`` with nothing written and answered once with a plain :data:`APPLY_STALE`
+    notice."""
     from . import phone
     if issuer.valid_source(source) is None:
         return None
@@ -541,14 +587,43 @@ def apply_by_message(conn, chat_id, message_id, now: datetime, source: dict | No
                        (d["offer_id"],)).fetchone()
     if row is None or row["level"] != "ask" or row["status"] != "offered":
         return None
-    if to_utc(now) - to_utc(datetime.fromisoformat(row["created_at"])) > ASK_WINDOW:
-        return None
     data = _data_of(conn)
     if phone.before_stop(data, row["created_at"]) or phone.before_stop(data, now):
         return None
+    code = stale(conn, row, now)
+    if code:
+        _set(conn, row["id"], now, status="expired", code=code)
+        return {"target": "offer", "offer_id": d["offer_id"], "proposal": row["id"], "request": "expired",
+                "code": code, "confirm": APPLY_STALE[code]}
+    if to_utc(now) - to_utc(datetime.fromisoformat(row["created_at"])) > ASK_WINDOW:
+        return None
     out = request(conn, data, row["id"], now, grant_source=source)
     return {"target": "offer", "offer_id": d["offer_id"], "proposal": row["id"], "request": out,
-            "confirm": APPLY_CONFIRM.get(out, APPLY_CONFIRM["blocked"])}
+            "confirm": APPLY_CONFIRM.get(out, APPLY_CONFIRM["blocked"]),
+            **({"undo_of": row["id"]} if out == "requested" else {})}    # only this confirmation offers an undo
+
+
+# Which proposal a sent "doing it now" confirmation is about. Kept apart from ``deliveries`` / ``offers`` (a
+# confirmation is no offer: no caps, ratings or chat context). Created by the first link; ``user_version`` is unchanged,
+# so an older Ruby still opens the store and ignores the table.
+_CONFIRMATIONS = "acting_confirmations"
+
+
+def link_confirmation(conn, proposal_id: int, *, transport: str, chat_id, message_ref, now: datetime) -> None:
+    conn.execute(f"CREATE TABLE IF NOT EXISTS {_CONFIRMATIONS} (transport TEXT NOT NULL, chat_id TEXT NOT NULL, "
+                 "message_ref TEXT NOT NULL, proposal_id INTEGER NOT NULL, sent_at TEXT NOT NULL, "
+                 "PRIMARY KEY (transport, chat_id, message_ref))")
+    conn.execute(f"INSERT OR REPLACE INTO {_CONFIRMATIONS}(transport, chat_id, message_ref, proposal_id, sent_at) "
+                 "VALUES (?,?,?,?,?)", (transport, str(chat_id), str(message_ref), proposal_id, store.iso(now)))
+
+
+def _by_confirmation(conn, chat_id, message_id, transport: str | None):
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+                    (_CONFIRMATIONS,)).fetchone() is None:
+        return None
+    return conn.execute(f"SELECT p.* FROM {_CONFIRMATIONS} c JOIN proposals p ON p.id = c.proposal_id "
+                        "WHERE c.transport = ? AND c.chat_id = ? AND c.message_ref = ?",
+                        (transport, str(chat_id), str(message_id))).fetchone()
 
 
 def _undo_request_id(token: str) -> str:
@@ -598,16 +673,20 @@ def undo(conn, data: Path, *, proposal_id: int | None = None, token: str | None 
     return {"undo": "requested", "proposal": row["id"], "request_id": rid}
 
 
-def undo_by_message(conn, chat_id, message_id, now: datetime) -> dict | None:
-    """A reply "undo" to one of Ruby's confirmed messages that carries an executed action."""
+def undo_by_message(conn, chat_id, message_id, now: datetime, transport: str | None = None) -> dict | None:
+    """A reply "undo" to one of Ruby's confirmed messages that carries an executed action, or to the confirmation
+    sent on ``transport`` for it (:data:`_CONFIRMATIONS`). Before Hands' answer is collected nothing is undone and the
+    result carries the fixed :data:`UNDO_EARLY` notice as ``confirm``."""
     d = conn.execute("SELECT offer_id FROM deliveries WHERE chat_id = ? AND message_ref = ? AND status = 'confirmed' "
                      "ORDER BY id DESC LIMIT 1", (str(chat_id), str(message_id))).fetchone()
-    if d is None:
-        return None
-    row = _by_offer(conn, d["offer_id"])
+    row = _by_offer(conn, d["offer_id"]) if d is not None else _by_confirmation(conn, chat_id, message_id, transport)
     if row is None:
         return None
-    return {"offer_id": d["offer_id"], **undo(conn, _data_of(conn), proposal_id=row["id"], now=now, by="reply")}
+    out = {"offer_id": d["offer_id"] if d is not None else row["offer_id"],
+           **undo(conn, _data_of(conn), proposal_id=row["id"], now=now, by="reply")}
+    if out["undo"] == "not_undoable" and row["status"] == "requested":
+        out["confirm"] = UNDO_EARLY
+    return out
 
 
 # ---------- delivery gate + reports ----------
@@ -673,9 +752,22 @@ def _report(conn, data: Path, cfg: dict, row, now: datetime, transport) -> str:
     _set(conn, row["id"], now, report_offer_id=oid, report_due=0)
     if shadow:
         return "shadow_prepared"
+    route = _report_route(data)   # #43: approved through the main assistant -> reported back the same way
     return sender.deliver_offer(conn, oid, data=data, now=now, transport=transport or sender.urllib_transport,
                                 revalidate=lambda t: validate.validate(t, kind="offer", item=item, records=[]),
-                                work_taint=False)   # R6 r3: a fixed report (counts / dates), no model, no record text
+                                work_taint=False,   # R6 r3: a fixed report (counts / dates), no model, no record text
+                                **({"channel_binding": route} if route is not None else {}))
+
+
+def _report_route(data: Path):
+    """#43: while approvals through the user's main assistant are on (``ruby.relay_assistant.approvals_ready``), its
+    relay route, so the outcome report (and its undo) reaches the chat the change was approved in; else None (the
+    report goes as before)."""
+    from . import host_relay, relay_assistant
+    try:
+        return host_relay.route(data) if relay_assistant.approvals_ready(data) is True else None
+    except Exception:  # noqa: BLE001 — as before
+        return None
 
 
 def collect(conn, data: Path, cfg: dict, now: datetime, transport=None) -> dict:

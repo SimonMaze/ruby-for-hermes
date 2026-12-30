@@ -7,8 +7,8 @@ Tested on Windows 11 with Python 3.14.2. Start with the [three-command demo](../
 - A Windows checkout of this repository (the directory that contains `core\` and `demo\`).
 - CPython 3.11 or newer. The commands below use the Python launcher's `py -3.14`; with no launcher, use the full
   path to `python.exe` instead.
-- The `tzdata` package in that Python. Windows has no system time-zone database, and Ruby's clock is fixed to
-  `America/New_York`. Check it with:
+- The `tzdata` package in that Python. Windows has no system time-zone database, and Ruby defaults to
+  `America/New_York`. On `main`, [other time zones](USER-GUIDE.md#change-rubys-time-zone) are selectable in Ruby Controls. Changing zones has not been tested on Windows; the smoke test checks the default. Check it with:
 
   ```
   py -3.14 -c "import zoneinfo; print(zoneinfo.ZoneInfo('America/New_York'))"
@@ -62,7 +62,7 @@ Use a **disposable** Hermes environment without accounts or active jobs. These c
 ```powershell
 $root = Join-Path $env:LOCALAPPDATA 'hermes'
 $python = Join-Path $root 'hermes-agent\venv\Scripts\python.exe'
-& $python -I -c "import yaml, sqlite3, tzdata; print('Dependencies ready')"
+& $python -I -c "import ruamel.yaml, sqlite3, tzdata; print('Dependencies ready')"
 ```
 
 If the path or dependencies are missing, stop here. The demo environment is not the Hermes interpreter. If the check succeeds, run each step separately from the repository root and stop on any error:
@@ -95,7 +95,9 @@ Beta 3 was tested on Windows 11 with Python 3.14 in a disposable environment usi
 
 This is not a verified live installation. Windows desktop rendering, real messages, background scheduling and real accounts have not been validated. Apple integrations require a Mac. Work reminders are held without iMessage, not redirected to Telegram.
 
-Platform limits on Windows, from the code: the SQLite observer that guards reads of other programs' databases runs on macOS only, so Ruby refuses every WAL-mode source store on Windows (Hermes session stores for the session scan, and Apple Mail's index) instead of reading it. Calendar, Reminders and Apple Maps travel times need the separate macOS Almanac app; leave those sections out of `collectors.json` (see [core/README.md](../core/README.md)).
+Platform limits on Windows, from the code: the SQLite observer that guards reads of other programs' databases runs on macOS and Linux only, so Ruby refuses every WAL-mode source store on Windows (Hermes session stores for the session scan, and Apple Mail's index) instead of reading it. Calendar, Reminders and Apple Maps travel times need the separate macOS Almanac app; leave those sections out of `collectors.json` (see [core/README.md](../core/README.md)).
+
+TickTick needs Hermes 1.0.0 or later, and was tested on Windows only with a pretend TickTick server. Gmail, Google Calendar and Todoist through Hermes load in a scheduled check. None of these has been tested with a real account on Windows.
 
 ## What the smoke test covers
 
@@ -111,8 +113,9 @@ It runs three steps, each in a separate child process of the same Python:
    hands it, answers the way the Bot API would, and opens no connection. Four scenarios:
    - a. *pilot (live) mode, personal task:* the tick reports `sent`, and exactly one `sendMessage` for the
      invented home chat reaches the capture transport;
-   - b. *pilot mode, WORK-lane task:* the tick reports `send_refused:held_work_imessage_only`, and nothing reaches
-     the transport (Ruby sends WORK-lane text by iMessage only, never by Telegram);
+   - b. *pilot mode, WORK-lane task:* the tick reports `all_work_excluded` and does not ask the model. A WORK
+     offer given straight to the sender is refused with `refused:held_work_imessage_only`. Nothing reaches the
+     transport (Ruby sends WORK-lane text by iMessage only, never by Telegram);
    - c. *practice (shadow) mode, personal task:* the tick reports `shadow_prepared`, the offer is stored as a shadow
      offer, and nothing reaches the transport;
    - d. *inbound messages, through the gateway hook:* a stranger's `stop` from another chat and a plain message are
@@ -140,9 +143,11 @@ The model is scripted, at the same seam as in the sample briefing. No real model
 
 Installing Ruby (`rubyctl.py`), Hermes itself, cron jobs, real Telegram or iMessage delivery, the Controls plugin,
 the dream cycle, collectors, the session scanner, and Ruby's own test suite. These checks are separate from the installer and backend tests.
-## Optional Missions
+<a name="optional-missions"></a>
 
-See [Missions in PowerShell](MISSIONS.md#before-you-start). Use a fresh clone on local NTFS, outside the
+## Optional prep work
+
+See [prep work in PowerShell](MISSIONS.md#before-you-start). Use a fresh clone on local NTFS, outside the
 profile. The checkout must belong to you and not allow other users to write. Keep the repository's LF endings:
 Git applies `.gitattributes` on fresh checkouts. If a previous copy has CRLF, use a new clean checkout of the
 matching version rather than editing the trust manifest. Make sure `tzdata` is available in the interpreter's

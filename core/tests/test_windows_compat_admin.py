@@ -19,7 +19,7 @@ import pytest
 
 from send_helpers import FakeTelegram
 from ruby import sender
-from test_group_admin import TOKEN, _installed, member, synthetic_cron_jobs
+from test_group_admin import TOKEN, _installed, compatible_hermes, member, synthetic_cron_jobs
 
 
 def _is_cron(name: str) -> bool:
@@ -75,11 +75,17 @@ def test_absent_hermes_refuses_before_the_admin_check(tmp_path, monkeypatch, cap
     assert not agent.exists()
 
 
+@pytest.mark.parametrize("platform", [None, "linux"], ids=["host", "linux"])
 def test_absent_default_hermes_is_the_redirected_home_not_a_live_install(tmp_path, monkeypatch, capsys,
-                                                                         no_hermes_on_path):
+                                                                         no_hermes_on_path, platform):
     """Without ``HERMES_AGENT_DIR`` the agent defaults below the redirected home (``LOCALAPPDATA`` on Windows,
-    ``HOME`` elsewhere), so an isolated run refuses there instead of using a live Hermes install."""
+    ``HOME`` elsewhere), so an isolated run refuses there instead of using a live Hermes install. The ``linux`` case
+    runs rubyctl's Linux branch on any host; the interpreter's prefix is synthetic, since on Linux rubyctl also tries
+    the checkout above the running venv (pytest is often run with the Hermes venv's Python)."""
     import rubyctl
+    if platform is not None:
+        monkeypatch.setattr(sys, "platform", platform)
+    monkeypatch.setattr(sys, "prefix", str(tmp_path / "interpreter" / "venv"))
     user = tmp_path / "user"
     for var, sub in (("HOME", ""), ("USERPROFILE", ""), ("LOCALAPPDATA", "AppData/Local")):
         monkeypatch.setenv(var, str(user / sub))
@@ -132,9 +138,8 @@ def test_incompatible_synthetic_hermes_refuses_before_the_admin_check(tmp_path, 
     assert f"Hermes at {rubyctl.agent_dir()}: {expected}" in out
 
 
-def test_synthetic_capability_fixture_is_compatible(tmp_path, monkeypatch):
+def test_synthetic_capability_fixture_is_compatible(tmp_path, compatible_hermes):
     """The fixture ``test_group_admin`` uses passes the real pre-check, so its warning tests exercise status / verify
     past it, not a stubbed pre-check."""
     import rubyctl
-    monkeypatch.setattr(rubyctl, "cron_api", lambda profile: synthetic_cron_jobs())
     assert rubyctl.hermes_incompatibility(rubyctl.paths(_installed(tmp_path).resolve())) is None

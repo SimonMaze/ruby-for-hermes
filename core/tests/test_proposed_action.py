@@ -278,12 +278,21 @@ def _tick(pilot, records, decision_doc, tg=None, now=T0):
     return row, tg, transport
 
 
-def offer_doc(action=None, text="Two chores have been overdue for a week; Monday and Tuesday look open."):
+def offer_doc(action=None, text="Two chores are a week overdue; they were due on 2026-11-20."):
     from judge_helpers import decision
     d = decision("offer", item_ref="todoist:100", text=text, trigger="overdue")
     if action is not None:
         d["proposed_action"] = action
     return d
+
+
+def test_proposed_dates_cannot_ground_the_original_deadline(pilot, qroot):
+    doc = offer_doc(pa(), text="Two chores have been overdue for a week; Monday and Tuesday look open.")
+    row, tg, _ = _tick(pilot, overdue_records(3, 0), doc)
+    # F12: the refused claim was the whole text: a judged silence before any action (was: failed)
+    assert (row["reason"], row["outcome"]) == ("guard_unsupported", "dropped")
+    assert "action_outcome" not in row and not tg.calls and incoming(qroot) == []
+    assert store.open_store(pilot).execute("SELECT count(*) FROM proposals").fetchone()[0] == 0
 
 
 def test_practice_offer_says_would_and_never_executes_even_on_thumbs_up(pilot, qroot):
@@ -333,10 +342,11 @@ def test_ask_offer_is_one_reply_and_go_executes_via_hands(pilot, qroot):
 def test_rejected_action_still_sends_the_plain_offer(pilot, qroot):
     row, tg, _ = _tick(pilot, overdue_records(3, 2),
                        offer_doc(pa(tasks=[{"ref": "todoist:900", "due_date": "2026-11-30"}])))
-    assert row["decision"] == "offer" and row["action_outcome"] == "rejected:lane:work"
-    # R6 r3 recorded pin edit (owner decision 3, review R2 finding 2): the prompt showed WORK records, so the plain offer
-    # is iMessage-only; this harness is Telegram-only, so it is held (was: sent over Telegram). Still a plain offer.
-    assert row["reason"] == "send_refused:held_work_imessage_only" and tg.calls == []
+    # #38 part 1 recorded pin edit (issue #38 item 1: on Telegram a WORK / local-only item is left out per item before composition;
+    # was: rejected:lane:work, then held as work_imessage_only): the WORK task was never shown, so the action naming it is
+    # an unknown ref; the plain offer is sent without it. Still a plain offer.
+    assert row["decision"] == "offer" and row["action_outcome"] == "rejected:params:unknown_ref"
+    assert row["reason"] == "sent" and len(tg.texts()) == 1
     conn = store.open_store(pilot)
     assert "Todoist tasks" not in conn.execute("SELECT text FROM offers").fetchone()[0]
     assert conn.execute("SELECT count(*) FROM proposals").fetchone()[0] == 0
@@ -355,9 +365,11 @@ def test_shadow_mode_action_is_a_practice_line_in_the_shadow_offer(data_dir, qro
     assert o["shadow"] == 1 and "would move 2 Todoist tasks" in o["text"]
 
 
-def test_act_offer_request_has_no_grant_so_hands_refuses_and_nothing_moves(pilot, tmp_path, monkeypatch):
+def test_act_offer_request_has_no_grant_so_hands_refuses_and_nothing_moves(pilot, qroot, tmp_path, monkeypatch):
     """S17 (protocol v2): the executor ignores the request ``level``; an act-level request carries no user grant,
-    so hands refuses it (``no_grant``), nothing moves and no report is sent."""
+    so hands refuses it (``no_grant``), nothing moves and no report is sent. PLAN-R3 T3/T4 (RC10, recorded edit): the
+    judge path handles ``act`` as ``ask``, so the tick sends the ask-level offer, enqueues no request, the executor has
+    nothing to run and nothing moves."""
     hands_data = tmp_path / "hands" / "workspace"
     with FakeTodoist() as fake:
         (hands_data / "hands.json").write_text(json.dumps({"todoist_base_url": fake.base_url,
@@ -374,12 +386,14 @@ def test_act_offer_request_has_no_grant_so_hands_refuses_and_nothing_moves(pilot
         acting.set_level(conn, TYPE, "ask", by="j", now=T0 - timedelta(days=30), override=True)
         acting.set_level(conn, TYPE, "act", by="j", now=T0 - timedelta(days=1), override=True)
         row, tg, _ = _tick(pilot, records, offer_doc(pa()))
-        assert row["action_outcome"] == "act:requested" and tg.calls == []
+        assert row["action_outcome"] == "act_as_ask" and len(tg.calls) == 1
+        assert "Reply go and I'll move 2 Todoist tasks" in tg.texts()[0]
+        assert incoming(qroot) == []
         executor.run_once(now=T0 + timedelta(minutes=1), data=hands_data)
         assert fake.tasks == before and not any(m == "POST" for m, _, _ in fake.requests)
         acting.collect(conn, pilot, paths.load_config(pilot), T0 + timedelta(minutes=31), transport=tg)
         p = conn.execute("SELECT * FROM proposals").fetchone()
-        assert (p["status"], p["code"]) == ("refused", "no_grant") and tg.calls == []
+        assert (p["level"], p["status"], p["offer_id"]) == ("ask", "offered", row["offer_id"]) and len(tg.calls) == 1
 
 
 # ---------- dream connect: stored overnight, acted on only by a daytime tick ----------
@@ -445,7 +459,8 @@ def test_dream_module_never_imports_acting_or_hands():
     assert not names & {"acting", "hands", "queue", "executor", "todoist"}
 
 
-def test_morning_tick_offers_stored_dream_action_at_most_at_ask(pilot, qroot, monkeypatch):
+@pytest.fixture
+def morning_dream_action(pilot, qroot, monkeypatch):
     monkeypatch.setenv("RUBY_DATA", str(pilot))
     conn = store.open_store(pilot)
     acting.set_level(conn, TYPE, "ask", by="j", now=T0 - timedelta(days=30), override=True)
@@ -461,8 +476,25 @@ def test_morning_tick_offers_stored_dream_action_at_most_at_ask(pilot, qroot, mo
     _dream(pilot, doc)
     cand = conn.execute("SELECT id, item_ref FROM candidates WHERE source = 'dream_connect'").fetchone()
     assert incoming(qroot) == []
+    return conn, records, cand
+
+
+def test_dream_suggestion_does_not_prove_a_deadline(pilot, qroot, morning_dream_action):
     from judge_helpers import decision
+    conn, records, cand = morning_dream_action
     d = decision("offer", item_ref=cand["item_ref"], text="Monday is chore day; one overdue chore fits there.",
+                 trigger="plan")
+    row, tg, _ = _tick(pilot, records, d, now=T0)
+    # F12: the refused claim was the whole text: a judged silence before any action (was: failed)
+    assert (row["reason"], row["outcome"]) == ("guard_unsupported", "dropped")
+    assert "action_outcome" not in row and not tg.calls and incoming(qroot) == []
+    assert conn.execute("SELECT count(*) FROM proposals").fetchone()[0] == 0
+
+
+def test_morning_tick_offers_stored_dream_action_at_most_at_ask(pilot, qroot, morning_dream_action):
+    from judge_helpers import decision
+    conn, records, cand = morning_dream_action
+    d = decision("offer", item_ref=cand["item_ref"], text="One chore could move to Monday.",
                  trigger="plan")  # the judge offers the candidate; its stored action rides the same checks
     row, tg, _ = _tick(pilot, records, d, now=T0)
     # S17 taint: a dream-connect item has no closed provenance (fail closed: external) -> capped at ask, no request

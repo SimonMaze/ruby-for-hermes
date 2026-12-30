@@ -28,7 +28,7 @@ from datetime import datetime
 from pathlib import Path
 from urllib.parse import quote
 
-from . import planning_firewall as fw
+from . import planning_firewall as fw, win_io
 from .planning_firewall import FirewallError
 
 FILE_NAME = "collectors.json"
@@ -169,8 +169,9 @@ def _path_declarations(data: Path, doc: dict) -> list[str]:
     from . import intake, scanner
     keys = [s for s in ("bills",) if isinstance(doc.get(s), dict)]
     notes = doc.get("notes")
-    if isinstance(notes, dict) and isinstance(notes.get("obsidian"), dict):
-        keys.append("notes_obsidian")
+    for kind in ("obsidian", "keep"):   # issue #40: a Google Takeout export folder is an operator path too
+        if isinstance(notes, dict) and isinstance(notes.get(kind), dict):
+            keys.append(f"notes_{kind}")
     try:
         icfg = intake.load_config(data)
     except intake.ConfigError:
@@ -228,7 +229,7 @@ def provision(data, now: datetime, *, dry: bool = False) -> tuple[bool, list[str
         fd, tmp = tempfile.mkstemp(dir=data, prefix=".collectors.", suffix=".tmp")
         with os.fdopen(fd, "w") as fh:
             fh.write(json.dumps(new, indent=1) + "\n")
-        os.replace(tmp, path)
+        win_io.replace(tmp, path)
     conn = store.open_store(data)
     try:
         lines.append(f"store binding: {bind(conn, pol, now)}")
